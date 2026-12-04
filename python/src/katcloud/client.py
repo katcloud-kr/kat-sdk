@@ -11,6 +11,7 @@ import mimetypes
 import os
 import urllib.error
 import urllib.parse
+import time
 import urllib.request
 import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union, cast
@@ -80,6 +81,7 @@ class Client:
         base_url: Optional[str] = None,
         timeout: float = 30.0,
         transport: Optional[Transport] = None,
+        max_retries: int = 2,
     ) -> None:
         api_key = api_key or os.environ.get("KATCLOUD_API_KEY") or os.environ.get("KAT_API_KEY")
         if not api_key:
@@ -87,7 +89,9 @@ class Client:
         self.api_key = api_key
         self.base_url = (base_url or os.environ.get("KATCLOUD_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
         self.timeout = timeout
+        self.max_retries = max(0, int(max_retries))
         self._transport: Transport = transport or urllib_transport
+        self._sleep: Callable[[float], None] = time.sleep
 
     # ------------------------------------------------------------------ core
 
@@ -122,7 +126,7 @@ class Client:
         if headers:
             h.update(headers)
 
-        status, _resp_headers, content = self._transport(method, url, h, data, self.timeout)
+        status, _resp_headers, content = self._send(method, url, h, data)
         parsed: Any = None
         if content:
             text = content.decode("utf-8", errors="replace")
@@ -133,6 +137,42 @@ class Client:
         if status < 200 or status >= 300:
             raise KatError.from_response(status, parsed)
         return _unwrap(parsed)
+
+    def _send(
+        self, method: str, url: str, headers: Dict[str, str], data: Optional[bytes]
+    ) -> Tuple[int, Mapping[str, str], bytes]:
+        """Call the transport, retrying only what is safe to retry.
+
+        - 429 (rate limit): retried for every method. The server refused the
+          request, so nothing ran.
+        - network errors and 502/503/504: retried for GET only. A POST may have
+          run, so it is never repeated automatically.
+
+        Waits ``Retry-After`` seconds when the server sends it, otherwise
+        0.5s, 1s, 2s ... (capped at 8s). ``max_retries=0`` turns this off.
+        """
+        attempt = 0
+        while True:
+            try:
+                status, resp_headers, content = self._transport(method, url, headers, data, self.timeout)
+            except KatError as e:
+                if e.status != 0 or method != "GET" or attempt >= self.max_retries:
+                    raise
+                self._sleep(min(8.0, 0.5 * (2**attempt)))
+                attempt += 1
+                continue
+            retryable = status == 429 or (method == "GET" and status in (502, 503, 504))
+            if not retryable or attempt >= self.max_retries:
+                return status, resp_headers, content
+            delay = min(8.0, 0.5 * (2**attempt))
+            for k, v in resp_headers.items():
+                if k.lower() == "retry-after":
+                    try:
+                        delay = min(30.0, max(0.0, float(v)))
+                    except ValueError:
+                        pass
+            self._sleep(delay)
+            attempt += 1
 
     @staticmethod
     def _seg(value: Union[int, str]) -> str:
@@ -385,3 +425,396 @@ class Client:
     def rotate_webhook_secret(self) -> WebhookSecret:
         """``POST /webhook/secret/rotate``: later deliveries are signed with the new secret."""
         return cast(WebhookSecret, self.request("POST", "/webhook/secret/rotate"))
+
+    # ================================================================= 0.2.0
+    # One method per Studio API route. Request bodies are plain dicts with the
+    # field names of the API docs, so a new server field needs no SDK release.
+
+    # ------------------------------------------------------------ groups
+
+    def list_plans(self) -> Any:
+        """``GET /group/plans``: plans and prices."""
+        return self.request("GET", "/group/plans")
+
+    def get_group(self, group_id: int) -> Any:
+        """``GET /group/{groupId}``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}")
+
+    def update_group(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``PATCH /group/{groupId}``."""
+        return self.request("PATCH", f"/group/{self._seg(group_id)}", body=dict(body))
+
+    def get_ai_usage(self, group_id: int, **query: Any) -> Any:
+        """``GET /group/{groupId}/ai-usage``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/ai-usage", query=query)
+
+    def get_call_forward(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/call-forward``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/call-forward")
+
+    def update_call_forward(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``PATCH /group/{groupId}/call-forward``."""
+        return self.request("PATCH", f"/group/{self._seg(group_id)}/call-forward", body=dict(body))
+
+    def add_member(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``POST /group/{groupId}/member``."""
+        return self.request("POST", f"/group/{self._seg(group_id)}/member", body=dict(body))
+
+    def remove_member(self, group_id: int, group_member_id: int) -> None:
+        """``DELETE /group/{groupId}/member/{groupMemberId}``."""
+        self.request("DELETE", f"/group/{self._seg(group_id)}/member/{self._seg(group_member_id)}")
+
+    def update_member_call_receive(self, group_id: int, group_member_id: int, body: Mapping[str, Any]) -> Any:
+        """``PATCH /group/{groupId}/member/{groupMemberId}/call-receive``."""
+        return self.request(
+            "PATCH",
+            f"/group/{self._seg(group_id)}/member/{self._seg(group_member_id)}/call-receive",
+            body=dict(body),
+        )
+
+    def get_budget(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/budget``: monthly spending limit."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/budget")
+
+    def set_budget(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``PUT /group/{groupId}/budget``."""
+        return self.request("PUT", f"/group/{self._seg(group_id)}/budget", body=dict(body))
+
+    def get_call_announcement(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/call-announcement``: recording notice settings."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/call-announcement")
+
+    def set_call_announcement(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``PUT /group/{groupId}/call-announcement``."""
+        return self.request("PUT", f"/group/{self._seg(group_id)}/call-announcement", body=dict(body))
+
+    def delete_call_announcement_audio(self, group_id: int) -> None:
+        """``DELETE /group/{groupId}/call-announcement/audio``."""
+        self.request("DELETE", f"/group/{self._seg(group_id)}/call-announcement/audio")
+
+    # ------------------------------------------------------------ numbers
+
+    def get_number_quote(self, group_id: int, **query: Any) -> Any:
+        """``GET /group/{groupId}/numbers/quote``: price of one more number."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/numbers/quote", query=query)
+
+    def add_number(self, group_id: int, body: Optional[Mapping[str, Any]] = None) -> Any:
+        """``POST /group/{groupId}/numbers``: add a number to the group (paid)."""
+        return self.request("POST", f"/group/{self._seg(group_id)}/numbers", body=dict(body or {}))
+
+    def release_number(self, group_id: int, number: str) -> None:
+        """``DELETE /group/{groupId}/numbers/{number}``: give a number back. Cannot be undone."""
+        self.request("DELETE", f"/group/{self._seg(group_id)}/numbers/{self._seg(number)}")
+
+    def get_number_routing(self, group_id: int, number: str) -> Any:
+        """``GET /group/{groupId}/numbers/{number}/routing``: where inbound calls go."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/numbers/{self._seg(number)}/routing")
+
+    def set_number_routing(self, group_id: int, number: str, body: Mapping[str, Any]) -> Any:
+        """``PUT /group/{groupId}/numbers/{number}/routing``."""
+        return self.request(
+            "PUT",
+            f"/group/{self._seg(group_id)}/numbers/{self._seg(number)}/routing",
+            body=dict(body),
+        )
+
+    def test_number_routing(self, group_id: int, number: str, body: Optional[Mapping[str, Any]] = None) -> Any:
+        """``POST /group/{groupId}/numbers/{number}/routing/test``."""
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/numbers/{self._seg(number)}/routing/test",
+            body=dict(body or {}),
+        )
+
+    # ------------------------------------------------------------ agents
+
+    def create_agent(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``POST /group/{groupId}/agent``."""
+        return self.request("POST", f"/group/{self._seg(group_id)}/agent", body=dict(body))
+
+    def update_agent(self, group_id: int, agent_id: int, body: Mapping[str, Any]) -> Any:
+        """``PATCH /group/{groupId}/agent/{agentId}``."""
+        return self.request("PATCH", f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}", body=dict(body))
+
+    def delete_agent(self, group_id: int, agent_id: int) -> None:
+        """``DELETE /group/{groupId}/agent/{agentId}``."""
+        self.request("DELETE", f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}")
+
+    def list_agent_revisions(self, group_id: int, agent_id: int, **query: Any) -> Any:
+        """``GET /group/{groupId}/agent/{agentId}/revision``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/revision", query=query)
+
+    def list_voice_models(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/voice-model``: voices an agent can use."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/voice-model")
+
+    def list_agent_channels(self, group_id: int, agent_id: int) -> Any:
+        """``GET /group/{groupId}/agent/{agentId}/channel``: numbers this agent answers."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/channel")
+
+    def set_agent_channels(self, group_id: int, agent_id: int, body: Mapping[str, Any]) -> Any:
+        """``PUT /group/{groupId}/agent/{agentId}/channel``."""
+        return self.request(
+            "PUT",
+            f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/channel",
+            body=dict(body),
+        )
+
+    def list_agent_manuals(self, group_id: int, agent_id: int) -> Any:
+        """``GET /group/{groupId}/agent/{agentId}/manual``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/manual")
+
+    def create_agent_manual(self, group_id: int, agent_id: int, body: Mapping[str, Any]) -> Any:
+        """``POST /group/{groupId}/agent/{agentId}/manual``."""
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/manual",
+            body=dict(body),
+        )
+
+    def update_agent_manual(self, group_id: int, agent_id: int, manual_id: int, body: Mapping[str, Any]) -> Any:
+        """``PATCH /group/{groupId}/agent/{agentId}/manual/{manualId}``."""
+        return self.request(
+            "PATCH",
+            f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/manual/{self._seg(manual_id)}",
+            body=dict(body),
+        )
+
+    def delete_agent_manual(self, group_id: int, agent_id: int, manual_id: int) -> None:
+        """``DELETE /group/{groupId}/agent/{agentId}/manual/{manualId}``."""
+        self.request(
+            "DELETE",
+            f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/manual/{self._seg(manual_id)}",
+        )
+
+    def list_agent_tools(self, group_id: int, agent_id: int) -> Any:
+        """``GET /group/{groupId}/agent/{agentId}/tool``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/tool")
+
+    def create_agent_tool(self, group_id: int, agent_id: int, body: Mapping[str, Any]) -> Any:
+        """``POST /group/{groupId}/agent/{agentId}/tool``."""
+        return self.request("POST", f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/tool", body=dict(body))
+
+    def update_agent_tool(self, group_id: int, agent_id: int, tool_id: int, body: Mapping[str, Any]) -> Any:
+        """``PATCH /group/{groupId}/agent/{agentId}/tool/{toolId}``."""
+        return self.request(
+            "PATCH",
+            f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/tool/{self._seg(tool_id)}",
+            body=dict(body),
+        )
+
+    def refresh_agent_tool(self, group_id: int, agent_id: int, tool_id: int) -> Any:
+        """``POST /group/{groupId}/agent/{agentId}/tool/{toolId}/refresh``."""
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/tool/{self._seg(tool_id)}/refresh",
+        )
+
+    def test_agent_tool(
+        self, group_id: int, agent_id: int, tool_id: int, body: Optional[Mapping[str, Any]] = None
+    ) -> Any:
+        """``POST /group/{groupId}/agent/{agentId}/tool/{toolId}/test``."""
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/tool/{self._seg(tool_id)}/test",
+            body=dict(body or {}),
+        )
+
+    def delete_agent_tool(self, group_id: int, agent_id: int, tool_id: int) -> None:
+        """``DELETE /group/{groupId}/agent/{agentId}/tool/{toolId}``."""
+        self.request("DELETE", f"/group/{self._seg(group_id)}/agent/{self._seg(agent_id)}/tool/{self._seg(tool_id)}")
+
+    # ------------------------------------------------------------ calls
+
+    def stop_ai_outbound_recording(self, group_id: int, request_id: str) -> Any:
+        """``POST /group/{groupId}/ai-outbound/calls/{requestId}/recording/stop``."""
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/ai-outbound/calls/{self._seg(request_id)}/recording/stop",
+        )
+
+    def list_call_events(self, group_id: int, call_id: str, **query: Any) -> Any:
+        """``GET /group/{groupId}/calls/{callId}/events``: timeline of one call."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/calls/{self._seg(call_id)}/events", query=query)
+
+    def delete_call_history(self, group_id: int, call_history_id: str) -> None:
+        """``DELETE /group/{groupId}/call-history/{callHistoryId}``: cannot be undone."""
+        self.request("DELETE", f"/group/{self._seg(group_id)}/call-history/{self._seg(call_history_id)}")
+
+    def erase_counterpart_records(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``POST /group/{groupId}/call-history/counterpart-erasure``: erase one caller's records."""
+        return self.request("POST", f"/group/{self._seg(group_id)}/call-history/counterpart-erasure", body=dict(body))
+
+    def get_call_record_privacy(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/call-record-privacy``: recording, masking and retention settings."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/call-record-privacy")
+
+    def set_call_record_privacy(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``PUT /group/{groupId}/call-record-privacy``."""
+        return self.request("PUT", f"/group/{self._seg(group_id)}/call-record-privacy", body=dict(body))
+
+    def get_message_retention(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/message-retention``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/message-retention")
+
+    def set_message_retention(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``PUT /group/{groupId}/message-retention``."""
+        return self.request("PUT", f"/group/{self._seg(group_id)}/message-retention", body=dict(body))
+
+    # ------------------------------------------------------------ media stream
+
+    def create_media_stream_call(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``POST /group/{groupId}/media-stream/calls``: outbound call whose audio goes to your WebSocket."""
+        return self.request("POST", f"/group/{self._seg(group_id)}/media-stream/calls", body=dict(body))
+
+    def get_media_stream_call(self, group_id: int, call_id: str) -> Any:
+        """``GET /group/{groupId}/media-stream/calls/{callId}``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/media-stream/calls/{self._seg(call_id)}")
+
+    def terminate_media_stream_call(self, group_id: int, call_id: str) -> Any:
+        """``POST /group/{groupId}/media-stream/calls/{callId}/termination``."""
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/media-stream/calls/{self._seg(call_id)}/termination",
+        )
+
+    def transfer_media_stream_call(self, group_id: int, call_id: str, body: Mapping[str, Any]) -> Any:
+        """``POST /group/{groupId}/media-stream/calls/{callId}/transfer``."""
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/media-stream/calls/{self._seg(call_id)}/transfer",
+            body=dict(body),
+        )
+
+    def list_media_stream_inbound(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/media-stream/inbound``: numbers whose inbound audio is streamed."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/media-stream/inbound")
+
+    def set_media_stream_inbound(self, group_id: int, number: str, body: Mapping[str, Any]) -> Any:
+        """``PUT /group/{groupId}/media-stream/inbound/{number}``."""
+        return self.request(
+            "PUT",
+            f"/group/{self._seg(group_id)}/media-stream/inbound/{self._seg(number)}",
+            body=dict(body),
+        )
+
+    def delete_media_stream_inbound(self, group_id: int, number: str) -> None:
+        """``DELETE /group/{groupId}/media-stream/inbound/{number}``."""
+        self.request("DELETE", f"/group/{self._seg(group_id)}/media-stream/inbound/{self._seg(number)}")
+
+    # ------------------------------------------------------------ SIP trunks
+
+    def list_sip_trunks(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/sip-trunks``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/sip-trunks")
+
+    def create_sip_trunk(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``POST /group/{groupId}/sip-trunks``: the password is shown only in this response."""
+        return self.request("POST", f"/group/{self._seg(group_id)}/sip-trunks", body=dict(body))
+
+    def update_sip_trunk(self, group_id: int, trunk_id: int, body: Mapping[str, Any]) -> Any:
+        """``PATCH /group/{groupId}/sip-trunks/{trunkId}``."""
+        return self.request(
+            "PATCH",
+            f"/group/{self._seg(group_id)}/sip-trunks/{self._seg(trunk_id)}",
+            body=dict(body),
+        )
+
+    def reissue_sip_trunk_credential(self, group_id: int, trunk_id: int) -> Any:
+        """``POST /group/{groupId}/sip-trunks/{trunkId}/credential/reissue``: the old password stops working."""
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/sip-trunks/{self._seg(trunk_id)}/credential/reissue",
+        )
+
+    def delete_sip_trunk(self, group_id: int, trunk_id: int) -> None:
+        """``DELETE /group/{groupId}/sip-trunks/{trunkId}``."""
+        self.request("DELETE", f"/group/{self._seg(group_id)}/sip-trunks/{self._seg(trunk_id)}")
+
+    # ------------------------------------------------------------ group webhooks
+
+    def list_group_webhooks(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/webhook``: webhooks of one group (project)."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/webhook")
+
+    def set_group_webhook(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``PUT /group/{groupId}/webhook``: create or replace the URL of one event type."""
+        return self.request("PUT", f"/group/{self._seg(group_id)}/webhook", body=dict(body))
+
+    def delete_group_webhook(self, group_id: int, event_type: str) -> None:
+        """``DELETE /group/{groupId}/webhook/{eventType}``."""
+        self.request("DELETE", f"/group/{self._seg(group_id)}/webhook/{self._seg(event_type)}")
+
+    def test_group_webhook(self, group_id: int, body: Mapping[str, Any]) -> Any:
+        """``POST /group/{groupId}/webhook/test``."""
+        return self.request("POST", f"/group/{self._seg(group_id)}/webhook/test", body=dict(body))
+
+    def get_group_webhook_secret(self, group_id: int) -> Any:
+        """``GET /group/{groupId}/webhook/secret``."""
+        return self.request("GET", f"/group/{self._seg(group_id)}/webhook/secret")
+
+    def rotate_group_webhook_secret(self, group_id: int) -> Any:
+        """``POST /group/{groupId}/webhook/secret/rotate``."""
+        return self.request("POST", f"/group/{self._seg(group_id)}/webhook/secret/rotate")
+
+    # ------------------------------------------------------------ Kakao
+
+    def list_kakao_templates(self, **query: Any) -> Any:
+        """``GET /message/kakao/templates``: AlimTalk templates you can send."""
+        return self.request("GET", "/message/kakao/templates", query=query)
+
+    def send_kakao_message(self, body: Mapping[str, Any]) -> Any:
+        """``POST /message/kakao/send``: send an AlimTalk (paid)."""
+        return self.request("POST", "/message/kakao/send", body=dict(body))
+
+    def get_kakao_message_result(self, chat_id: str, **query: Any) -> Any:
+        """``GET /message/kakao/send-result/{chatId}``."""
+        return self.request("GET", f"/message/kakao/send-result/{self._seg(chat_id)}", query=query)
+
+    def list_kakao_messages(self, **query: Any) -> Any:
+        """``GET /message/kakao/messages``."""
+        return self.request("GET", "/message/kakao/messages", query=query)
+
+    # ------------------------------------------------------------ chat
+
+    def list_chats(self, **query: Any) -> Any:
+        """``GET /chat``: messages of a chat room."""
+        return self.request("GET", "/chat", query=query)
+
+    def send_chat(self, body: Mapping[str, Any]) -> Any:
+        """``POST /chat``."""
+        return self.request("POST", "/chat", body=dict(body))
+
+    def list_chat_rooms(self, **query: Any) -> Any:
+        """``GET /chat-room``."""
+        return self.request("GET", "/chat-room", query=query)
+
+    def get_chat_room(self, chat_room_id: Union[int, str], **query: Any) -> Any:
+        """``GET /chat-room/{chatRoomId}``."""
+        return self.request("GET", f"/chat-room/{self._seg(chat_room_id)}", query=query)
+
+    def create_chat_room(self, body: Mapping[str, Any]) -> Any:
+        """``POST /chat-room``."""
+        return self.request("POST", "/chat-room", body=dict(body))
+
+    def delete_chat_room(self, chat_room_id: Union[int, str]) -> None:
+        """``DELETE /chat-room/{chatRoomId}``."""
+        self.request("DELETE", f"/chat-room/{self._seg(chat_room_id)}")
+
+    def set_web_chat_suggestions(self, body: Mapping[str, Any]) -> Any:
+        """``PUT /web-chat/suggestions``."""
+        return self.request("PUT", "/web-chat/suggestions", body=dict(body))
+
+    # ------------------------------------------------------------ billing
+
+    def get_credit_summary(self) -> Any:
+        """``GET /payment/credit/summary``: remaining credit."""
+        return self.request("GET", "/payment/credit/summary")
+
+    def list_credit_history(self, **query: Any) -> Any:
+        """``GET /payment/credit/history``."""
+        return self.request("GET", "/payment/credit/history", query=query)
+
+    def get_group_usage(self, group_id: int, **query: Any) -> Any:
+        """``GET /payment/group/{groupId}/usage``: calls, messages and AI usage of one group."""
+        return self.request("GET", f"/payment/group/{self._seg(group_id)}/usage", query=query)

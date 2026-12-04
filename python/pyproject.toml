@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "katcloud"
-version = "0.1.1"
+version = "0.2.0"
 description = "KAT Cloud API Python SDK"
 readme = "README.md"
 license = { text = "MIT" }

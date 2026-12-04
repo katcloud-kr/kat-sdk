@@ -27,3 +27,10 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - 기본 주소를 `https://api.katcloud.kr` 로 바꿨다. 환경 변수는 `KATCLOUD_API_KEY` 가 먼저이고 `KAT_API_KEY` 도 읽는다.
 - npm: 각 package.json 의 `private` 을 지웠고, CLI 는 `@katcloud/sdk` 를 의존성으로 쓴다(저장소 안에서는 루트 워크스페이스가 `node/` 로 잇는다).
 - npm 에 올리려면 npmjs.com 의 `katcloud` 조직, 저장소 비밀값 `NPM_TOKEN`, 저장소 변수 `PUBLISH_NPM=true` 가 있어야 한다. 셋이 갖춰지기 전에 Release 를 만들면 PyPI 에만 올라간다.
+
+## 0.2.0 (2026-12-04) 메모
+
+- 공개 API(studio-api, main a82415e03 기준) 컨트롤러 경로를 메서드로 채웠다. Python·Node 각각 77개 추가.
+- 뺀 것: 파일 올리기(multipart)인 채팅 미디어 업로드와 안내멘트 오디오 올리기·내려받기.
+- 요청 본문은 객체 그대로 넘긴다. 필드 이름을 타입으로 굳히지 않았다.
+- 자동 재시도: 429 는 전부, 네트워크 오류·502·503·504 는 GET 만.
