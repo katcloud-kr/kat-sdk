@@ -6,8 +6,8 @@
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 
-export const VERSION = '0.1.0';
-export const DEFAULT_BASE_URL = 'https://studio-gateway.zerocall.kr';
+export const VERSION = '0.1.1';
+export const DEFAULT_BASE_URL = 'https://api.katcloud.kr';
 export const TIMESTAMP_HEADER = 'X-Webhook-Timestamp';
 export const SIGNATURE_HEADER = 'X-Webhook-Signature';
 export const DEFAULT_TOLERANCE_SECONDS = 300;
@@ -72,8 +72,8 @@ export class KatClient {
    */
   constructor(options = {}) {
     const env = typeof process !== 'undefined' ? process.env : {};
-    const apiKey = options.apiKey ?? env.KATCLOUD_API_KEY;
-    if (!apiKey) throw new Error('apiKey is required (or set KATCLOUD_API_KEY)');
+    const apiKey = options.apiKey ?? env.KATCLOUD_API_KEY ?? env.KAT_API_KEY;
+    if (!apiKey) throw new Error('apiKey is required (or set KATCLOUD_API_KEY or KAT_API_KEY)');
     this.apiKey = apiKey;
     this.baseUrl = (options.baseUrl ?? env.KATCLOUD_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
     this.timeoutMs = options.timeoutMs ?? 30_000;

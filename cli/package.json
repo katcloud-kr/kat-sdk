@@ -1,17 +1,21 @@
 {
   "name": "@katcloud/cli",
-  "version": "0.1.0",
-  "description": "kat — KAT Cloud command line (zero dependencies). Not yet published.",
-  "private": true,
+  "version": "0.1.1",
+  "description": "kat — KAT Cloud command line.",
   "type": "module",
   "bin": {
     "kat": "./bin/kat.js"
   },
-  "files": ["bin"],
+  "files": ["bin", "README.md"],
+  "dependencies": {
+    "@katcloud/sdk": "^0.1.1"
+  },
   "engines": {
     "node": ">=18.17"
   },
+  "keywords": ["katcloud", "cli", "telephony", "sms", "ai-call"],
   "homepage": "https://katcloud.kr/docs/api",
+  "repository": { "type": "git", "url": "git+https://github.com/katcloud-kr/kat-sdk.git", "directory": "cli" },
   "license": "MIT",
   "author": "한국에이아이통신(주)"
 }

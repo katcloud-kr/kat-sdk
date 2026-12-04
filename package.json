@@ -1,0 +1,6 @@
+{
+  "name": "kat-sdk",
+  "private": true,
+  "description": "KAT Cloud SDK repository root (workspace only, not published).",
+  "workspaces": ["node", "cli"]
+}

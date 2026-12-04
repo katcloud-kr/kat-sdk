@@ -24,7 +24,7 @@ export declare class WebhookSignatureError extends Error {}
 export interface KatClientOptions {
   /** Defaults to env KATCLOUD_API_KEY. */
   apiKey?: string;
-  /** Defaults to env KATCLOUD_BASE_URL or https://studio-gateway.zerocall.kr */
+  /** Defaults to env KATCLOUD_BASE_URL or https://api.katcloud.kr */
   baseUrl?: string;
   timeoutMs?: number;
   fetch?: typeof fetch;

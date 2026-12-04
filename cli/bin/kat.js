@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// kat — KAT Cloud CLI. Zero dependencies; uses the local Node SDK by relative import.
+// kat — KAT Cloud CLI. Zero dependencies; built on @katcloud/sdk.
 import { parseArgs } from 'node:util';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, chmodSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline/promises';
-// TODO(publish): switch to '@katcloud/sdk' once published; relative import keeps this repo dependency-free.
-import { KatClient, KatError, verifyWebhookSignature, DEFAULT_BASE_URL } from '../../node/index.js';
+// Uses the published SDK; inside this repo the npm workspace links it to ../node.
+import { KatClient, KatError, verifyWebhookSignature, DEFAULT_BASE_URL } from '@katcloud/sdk';
 
 const CONFIG_DIR = process.env.KATCLOUD_CONFIG_DIR ?? join(homedir(), '.katcloud');
 const CONFIG_FILE = join(CONFIG_DIR, 'config.json');
@@ -96,7 +96,7 @@ function saveConfig(cfg) {
 
 function client(values) {
   const cfg = loadConfig();
-  const apiKey = values['api-key'] ?? process.env.KATCLOUD_API_KEY ?? cfg.apiKey;
+  const apiKey = values['api-key'] ?? process.env.KATCLOUD_API_KEY ?? process.env.KAT_API_KEY ?? cfg.apiKey;
   if (!apiKey) throw new UsageError('API 키가 없습니다. 먼저 `kat login` 을 실행하거나 KATCLOUD_API_KEY 를 설정하세요.');
   const baseUrl = values['base-url'] ?? process.env.KATCLOUD_BASE_URL ?? cfg.baseUrl ?? DEFAULT_BASE_URL;
   return new KatClient({ apiKey, baseUrl });

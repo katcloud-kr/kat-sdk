@@ -2,31 +2,30 @@
 
 한국에이아이통신(주) KAT Cloud API 용 Python SDK, Node SDK, `kat` CLI, 예제 모음입니다.
 
-> Python SDK 는 PyPI 에 있습니다(`pip install katcloud`). Node SDK 와 CLI 는 npm 게시 전이라, 지금은 이 저장소를 받아 로컬 경로로 씁니다.
-
 - API 문서: https://katcloud.kr/docs/api
-- Base URL: `https://studio-gateway.zerocall.kr`
+- Base URL: `https://api.katcloud.kr`
 - 인증: 모든 요청에 `x-api-key: <API 키>` 헤더 (콘솔에서 발급)
 
 | 폴더 | 내용 |
 |------|------|
 | `python/` | `katcloud` 패키지 — 표준 라이브러리만 사용, Python 3.8+ |
 | `node/` | `@katcloud/sdk` — ESM, 의존성 없음, Node 18+ (내장 `fetch`) |
-| `cli/` | `kat` 명령 — 의존성 없음, `node/` 를 그대로 가져다 씀 |
+| `cli/` | `@katcloud/cli` — `kat` 명령, `@katcloud/sdk` 만 사용 |
 | `examples/` | 웹훅 수신(서명 검증), AI 발신, 문자 발송, MCP 연결 |
 
 ## 설치
 
 ```bash
 pip install katcloud
-npm install @katcloud/sdk        # npm 게시 후
-npm install -g @katcloud/cli     # npm 게시 후
+npm install @katcloud/sdk
+npm install -g @katcloud/cli
 ```
 
-지금 로컬에서 쓰려면:
+이 저장소를 받아 로컬에서 쓰려면:
 
 ```bash
 pip install -e ./python          # 또는 PYTHONPATH=python/src
+npm install                      # node/ 와 cli/ 를 워크스페이스로 연결
 node cli/bin/kat.js --help
 ```
 
@@ -35,7 +34,7 @@ node cli/bin/kat.js --help
 ```python
 from katcloud import Client, KatError
 
-kat = Client(api_key="zpa.123.…")          # 또는 환경 변수 KATCLOUD_API_KEY
+kat = Client(api_key="zpa.123.…")          # 또는 환경 변수 KATCLOUD_API_KEY(KAT_API_KEY 도 읽음)
 groups = kat.list_groups()
 chat_id = kat.send_message("01098765432", "예약이 확정되었습니다.", from_number="07012345678")
 page = kat.list_call_history(group_id=groups[0]["id"], limit=20)
@@ -98,7 +97,7 @@ const event = constructWebhookEvent(rawBody, req.headers, secret);
 | 웹훅 | `GET/POST /webhook`, `PATCH/DELETE /webhook/{id}`, `POST /webhook/{id}/test`, `GET /webhook/secret`, `POST /webhook/secret/rotate` |
 
 나머지(채팅방·채팅, 상담원 매뉴얼·도구 등)는 `client.request(method, path, ...)` 로 직접 부를 수 있습니다.
-AI 발신 접수 본문은 공개 문서에 필드가 아직 없어 dict/객체를 그대로 넘깁니다.
+AI 발신 접수 본문은 [API 문서](https://katcloud.kr/docs/api)의 필드 그대로 dict/객체로 넘깁니다.
 
 ## 테스트
 
