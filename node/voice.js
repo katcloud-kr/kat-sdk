@@ -1194,7 +1194,9 @@ export { Toolbox as _Toolbox, TRANSFER_FAILED as _TRANSFER_FAILED };
 export {
   VoiceServiceError,
   deepgramStt,
+  deepgramTts,
   elevenlabsTts,
+  googleTts,
   openaiChat,
   openaiStt,
   openaiTts,

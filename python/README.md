@@ -204,6 +204,8 @@ MediaStreamServer(handler, port=8765).run()
 - `tools`, 끊기(`hangup`), `transfer_to` 는 위와 같습니다. 끊거나 넘길 때 할 말은 모델이 도구 인자로 넘기고, 그 말이 다 재생된 뒤 실행합니다.
 - `on_event(call, event)` 로 `transcript`(들은 말), `speech`(한 말), `tool_call`, `error` 를 받습니다. 모델·합성 요청이 실패해도 통화는 이어집니다.
 - `openai_chat(base_url=...)`: Groq, DeepSeek, Together, Fireworks, Mistral, xAI, Ollama 처럼 `/chat/completions` 가 호환되는 곳.
+- Gemini 글 모델: `openai_chat(api_key=GEMINI_KEY, base_url="https://generativelanguage.googleapis.com/v1beta/openai", model="gemini-flash-lite-latest")`. 도구 호출에 붙는 Gemini 서명은 SDK 가 그대로 돌려줍니다.
+- 음성 합성: `openai_tts`, `elevenlabs_tts`, `deepgram_tts`(Deepgram Aura, `model` 로 목소리·언어), `google_tts`(Google Cloud, 기본 `ko-KR`, `voice="ko-KR-Chirp3-HD-..."`). `google_tts` 는 `api_key` 또는 `access_token`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다.
 - `anthropic_chat()`: Claude. 이 부품만 Anthropic 공식 패키지가 필요합니다: `pip install "katcloud[anthropic]"`. 키는 `api_key` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-opus-5-5`, `effort`(기본 `"low"`)로 답하기 전에 생각하는 정도를 정합니다.
 
 각 처리기는 그 회사 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었습니다. 모델 이름과 세부 설정은 인자(`model`, `session`, `setup`, `init`, `settings`)로 바꾸고, `on_event(call, event)` 로 모델이 보내는 이벤트(대화 내용, 도구 호출)를 받습니다. 여기에 없는 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.

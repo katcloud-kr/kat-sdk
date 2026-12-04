@@ -1,6 +1,6 @@
 {
   "name": "@katcloud/cli",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "kat — KAT Cloud command line.",
   "type": "module",
   "bin": {
@@ -8,7 +8,7 @@
   },
   "files": ["bin", "README.md"],
   "dependencies": {
-    "@katcloud/sdk": "^0.10.0"
+    "@katcloud/sdk": "^0.11.0"
   },
   "engines": {
     "node": ">=18.17"

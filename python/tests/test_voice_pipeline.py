@@ -155,7 +155,10 @@ class PipelineTests(unittest.TestCase):
     def test_conversation_tools_and_hang_up(self):
         replies = [
             # arguments arrive in pieces
-            [tool_call("check_order", '{"order_'), {"tool_calls": [{"index": 0, "function": {"arguments": 'id":"A1"}'}}]}],
+            [
+                dict(tool_call("check_order", '{"order_'), tool_calls=[dict(tool_call("check_order", '{"order_')["tool_calls"][0], extra_content={"google": {"thought_signature": "sig"}})]),
+                {"tool_calls": [{"index": 0, "function": {"arguments": 'id":"A1"}'}}]},
+            ],
             [{"content": "주문하신 상품은 "}, {"content": "배송 완료입니다. 더 "}, {"content": "궁금한 점 있으세요?"}],
             [tool_call("hang_up", '{"message":"감사합니다. 안녕히 계세요."}', "tc2")],
         ]
@@ -195,6 +198,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(services.chat[0]["tools"][1]["function"]["parameters"]["required"], ["message"])
         self.assertEqual([m["role"] for m in services.chat[0]["messages"]], ["system", "assistant", "user"])
         self.assertEqual(services.chat[1]["messages"][-2]["tool_calls"][0]["function"]["arguments"], '{"order_id":"A1"}')
+        self.assertEqual(services.chat[1]["messages"][-2]["tool_calls"][0]["extra_content"], {"google": {"thought_signature": "sig"}})
         self.assertEqual(services.chat[1]["messages"][-1], {"role": "tool", "tool_call_id": "tc1", "content": "배송 완료"})
         self.assertEqual(services.chat[2]["messages"][-1], {"role": "user", "content": "됐어요, 끊어 주세요"})
         kinds = [e["type"] for e in events]

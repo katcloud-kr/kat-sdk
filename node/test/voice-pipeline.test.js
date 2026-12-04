@@ -135,7 +135,10 @@ test('helpers', () => {
 
 test('pipeline: conversation, tools and hang_up', async () => {
   const s = await services([
-    [toolCall('check_order', '{"order_'), { tool_calls: [{ index: 0, function: { arguments: 'id":"A1"}' } }] }],
+    [
+      { tool_calls: [{ ...toolCall('check_order', '{"order_').tool_calls[0], extra_content: { google: { thought_signature: 'sig' } } }] },
+      { tool_calls: [{ index: 0, function: { arguments: 'id":"A1"}' } }] },
+    ],
     [{ content: '주문하신 상품은 ' }, { content: '배송 완료입니다. 더 ' }, { content: '궁금한 점 있으세요?' }],
     [toolCall('hang_up', '{"message":"감사합니다. 안녕히 계세요."}', 'tc2')],
   ]);
@@ -167,6 +170,7 @@ test('pipeline: conversation, tools and hang_up', async () => {
   assert.deepEqual(s.chat[0].tools[1].function.parameters.required, ['message']);
   assert.deepEqual(s.chat[0].messages.map((m) => m.role), ['system', 'assistant', 'user']);
   assert.equal(s.chat[1].messages.at(-2).tool_calls[0].function.arguments, '{"order_id":"A1"}');
+  assert.deepEqual(s.chat[1].messages.at(-2).tool_calls[0].extra_content, { google: { thought_signature: 'sig' } });
   assert.deepEqual(s.chat[1].messages.at(-1), { role: 'tool', tool_call_id: 'tc1', content: '배송 완료' });
   assert.equal(events.filter((e) => e.type === 'tool_call').length, 2);
 });

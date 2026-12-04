@@ -8,6 +8,7 @@ any text model with an OpenAI-compatible chat endpoint can be used.
 """
 
 import asyncio
+import base64
 import json
 import re
 import ssl as _ssl
@@ -326,6 +327,8 @@ def openai_chat(
                 slot["id"] = tc.get("id") or slot["id"]
                 slot["name"] += fn.get("name") or ""
                 slot["arguments"] += fn.get("arguments") or ""
+                if tc.get("extra_content"):  # Gemini's thought signature: must be sent back as it came
+                    slot["extra_content"] = tc["extra_content"]
         if calls:
             yield "tool_calls", [calls[i] for i in sorted(calls)]
 
@@ -390,6 +393,110 @@ def elevenlabs_tts(
         target = "%s/%s/stream?output_format=%s" % (base_url.rstrip("/"), urllib.parse.quote(voice_id, safe=""), fmt)
         async for data in http_stream("POST", target, headers, json.dumps(body).encode("utf-8"), ssl=ssl):
             yield data
+
+    return _Tts(stream)
+
+
+DEEPGRAM_SPEAK_URL = "https://api.deepgram.com/v1/speak"
+GOOGLE_TTS_URL = "https://texttospeech.googleapis.com/v1/text:synthesize"
+
+
+def _strip_wav(data: bytes) -> bytes:
+    """The samples of a WAV file, or the bytes as they are when there is no WAV header."""
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return data
+    at = 12
+    while at + 8 <= len(data):
+        size = int.from_bytes(data[at + 4 : at + 8], "little")
+        if data[at : at + 4] == b"data":
+            return data[at + 8 : at + 8 + size]
+        at += 8 + size + (size & 1)
+    return b""
+
+
+def deepgram_tts(
+    *,
+    api_key: str,
+    model: str = "aura-2-thalia-en",
+    options: Optional[Dict[str, Any]] = None,
+    base_url: str = DEEPGRAM_SPEAK_URL,
+    ssl: Any = None,
+) -> _Tts:
+    """Text-to-speech with Deepgram Aura. Speech arrives as G.711 at 8 kHz, with no conversion.
+
+    ``model`` picks the voice and its language; ``options`` adds query parameters.
+    """
+
+    async def stream(text: str, call: Any) -> AsyncIterator[bytes]:
+        query: Dict[str, Any] = {
+            "model": model,
+            "encoding": "alaw" if call.codec == "PCMA" else "mulaw",
+            "sample_rate": 8000,
+            "container": "none",
+        }
+        query.update(options or {})
+        headers = {"Authorization": "Token " + api_key, "Content-Type": "application/json"}
+        target = base_url + "?" + urllib.parse.urlencode(query)
+        async for data in http_stream("POST", target, headers, json.dumps({"text": text}).encode("utf-8"), ssl=ssl):
+            yield data
+
+    return _Tts(stream)
+
+
+def google_tts(
+    *,
+    api_key: Optional[str] = None,
+    access_token: Any = None,
+    project: Optional[str] = None,
+    language: str = "ko-KR",
+    voice: Optional[str] = None,
+    options: Optional[Dict[str, Any]] = None,
+    url: str = GOOGLE_TTS_URL,
+    ssl: Any = None,
+) -> _Tts:
+    """Text-to-speech with Google Cloud Text-to-Speech, in the call's G.711 codec at 8 kHz.
+
+    Give either ``api_key`` (a Google Cloud API key allowed to use the
+    Text-to-Speech API) or ``access_token``: an OAuth token, or a function
+    (plain or async) that returns a fresh one, for example from
+    ``google.auth`` with a service account. ``project`` bills that project
+    (``x-goog-user-project``), which user credentials need. ``voice`` is a voice name such as ``"ko-KR-Chirp3-HD-Aoede"`` (the language's
+    default voice when left out). ``options`` is merged into the request
+    (``{"audioConfig": {"speakingRate": 1.1}}``). Each sentence comes back whole.
+    """
+
+    if not api_key and access_token is None:
+        raise ValueError("google_tts needs api_key or access_token")
+
+    async def stream(text: str, call: Any) -> AsyncIterator[bytes]:
+        body: Dict[str, Any] = {
+            "input": {"text": text},
+            "voice": {"languageCode": language},
+            "audioConfig": {"audioEncoding": "ALAW" if call.codec == "PCMA" else "MULAW", "sampleRateHertz": 8000},
+        }
+        if voice:
+            body["voice"]["name"] = voice
+        _merge(body, options or {})
+        headers = {"Content-Type": "application/json"}
+        if access_token is not None:
+            token = access_token() if callable(access_token) else access_token
+            if asyncio.iscoroutine(token):
+                token = await token
+            headers["Authorization"] = "Bearer " + str(token)
+        else:
+            headers["X-Goog-Api-Key"] = str(api_key)
+        if project:
+            headers["x-goog-user-project"] = project
+        raw = b""
+        async for data in http_stream("POST", url, headers, json.dumps(body).encode("utf-8"), ssl=ssl):
+            raw += data
+        try:
+            content = json.loads(raw.decode("utf-8")).get("audioContent") or ""
+        except ValueError:
+            raise VoiceServiceError(200, raw.decode("utf-8", "replace")) from None
+        audio = _strip_wav(base64.b64decode(content))
+        if audio:
+            yield audio
 
     return _Tts(stream)
 
@@ -536,7 +643,10 @@ def pipeline(
                     message: Dict[str, Any] = {"role": "assistant", "content": said.strip() or None}
                     if tool_calls:
                         message["tool_calls"] = [
-                            {"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": tc["arguments"] or "{}"}}
+                            dict(
+                                {"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": tc["arguments"] or "{}"}},
+                                **({"extra_content": tc["extra_content"]} if tc.get("extra_content") else {}),
+                            )
                             for tc in tool_calls
                         ]
                     history.append(message)
