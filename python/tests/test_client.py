@@ -40,7 +40,9 @@ class FakeTransport:
 
 def make(*responses):
     t = FakeTransport(*responses)
-    return Client(api_key="zpa.1.secret", base_url="https://api.test/", transport=t), t
+    kat = Client(api_key="zpa.1.secret", base_url="https://api.test/", transport=t)
+    kat._sleep = lambda seconds: None  # no real waiting in tests
+    return kat, t
 
 
 class ClientTests(unittest.TestCase):
@@ -161,7 +163,7 @@ class ErrorTests(unittest.TestCase):
         self.assertEqual(cm.exception.message, "content too long")
 
     def test_non_json_error(self):
-        kat, _ = make((502, "Bad Gateway"))
+        kat, _ = make((502, "Bad Gateway"), (502, "Bad Gateway"), (502, "Bad Gateway"))
         with self.assertRaises(KatError) as cm:
             kat.list_groups()
         self.assertEqual((cm.exception.status, cm.exception.message), (502, "Bad Gateway"))

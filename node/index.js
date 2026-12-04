@@ -6,7 +6,7 @@
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 
-export const VERSION = '0.1.1';
+export const VERSION = '0.2.0';
 export const DEFAULT_BASE_URL = 'https://api.katcloud.kr';
 export const TIMESTAMP_HEADER = 'X-Webhook-Timestamp';
 export const SIGNATURE_HEADER = 'X-Webhook-Signature';
@@ -68,7 +68,7 @@ const seg = (v) => encodeURIComponent(String(v));
 
 export class KatClient {
   /**
-   * @param {{ apiKey?: string, baseUrl?: string, timeoutMs?: number, fetch?: typeof fetch }} [options]
+   * @param {{ apiKey?: string, baseUrl?: string, timeoutMs?: number, maxRetries?: number, fetch?: typeof fetch }} [options]
    */
   constructor(options = {}) {
     const env = typeof process !== 'undefined' ? process.env : {};
@@ -77,6 +77,8 @@ export class KatClient {
     this.apiKey = apiKey;
     this.baseUrl = (options.baseUrl ?? env.KATCLOUD_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
     this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.maxRetries = Math.max(0, options.maxRetries ?? 2);
+    this._sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     this._fetch = options.fetch ?? globalThis.fetch;
     if (typeof this._fetch !== 'function') throw new Error('global fetch not found (Node 18+ required)');
   }
@@ -109,11 +111,27 @@ export class KatClient {
     }
     Object.assign(headers, opts.headers ?? {});
 
+    // Retries only what is safe: 429 for every method (the server refused, nothing ran);
+    // network errors and 502/503/504 for GET only (a POST may have run).
     let res;
-    try {
-      res = await this._fetch(url, { method, headers, body, signal: AbortSignal.timeout(this.timeoutMs) });
-    } catch (err) {
-      throw new KatError(0, 'NETWORK_ERROR', `${method} ${url} failed: ${err?.message ?? err}`);
+    for (let attempt = 0; ; attempt++) {
+      const canRetry = attempt < this.maxRetries;
+      let delayMs = Math.min(8000, 500 * 2 ** attempt);
+      try {
+        res = await this._fetch(url, { method, headers, body, signal: AbortSignal.timeout(this.timeoutMs) });
+      } catch (err) {
+        if (canRetry && method === 'GET') {
+          await this._sleep(delayMs);
+          continue;
+        }
+        throw new KatError(0, 'NETWORK_ERROR', `${method} ${url} failed: ${err?.message ?? err}`);
+      }
+      const retryable = res.status === 429 || (method === 'GET' && [502, 503, 504].includes(res.status));
+      if (!retryable || !canRetry) break;
+      const header = res.headers?.get?.('retry-after');
+      const after = header ? Number(header) : NaN;
+      if (Number.isFinite(after) && after >= 0) delayMs = Math.min(30_000, after * 1000);
+      await this._sleep(delayMs);
     }
     const text = await res.text();
     let parsed;
@@ -309,6 +327,415 @@ export class KatClient {
   /** `POST /webhook/secret/rotate` */
   rotateWebhookSecret() {
     return this.request('POST', '/webhook/secret/rotate');
+  }
+
+  // ================================================================= 0.2.0
+  // One method per Studio API route. Bodies are plain objects with the field names
+  // of the API docs, so a new server field needs no SDK release.
+
+  // ------------------------------------------------------------ groups
+
+  /** `GET /group/plans` — plans and prices. */
+  listPlans() {
+    return this.request('GET', '/group/plans');
+  }
+
+  /** `GET /group/{groupId}` */
+  getGroup(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}`);
+  }
+
+  /** `PATCH /group/{groupId}` */
+  updateGroup(groupId, body) {
+    return this.request('PATCH', `/group/${seg(groupId)}`, { body });
+  }
+
+  /** `GET /group/{groupId}/ai-usage` */
+  getAiUsage(groupId, query = {}) {
+    return this.request('GET', `/group/${seg(groupId)}/ai-usage`, { query });
+  }
+
+  /** `GET /group/{groupId}/call-forward` */
+  getCallForward(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/call-forward`);
+  }
+
+  /** `PATCH /group/{groupId}/call-forward` */
+  updateCallForward(groupId, body) {
+    return this.request('PATCH', `/group/${seg(groupId)}/call-forward`, { body });
+  }
+
+  /** `POST /group/{groupId}/member` */
+  addMember(groupId, body) {
+    return this.request('POST', `/group/${seg(groupId)}/member`, { body });
+  }
+
+  /** `DELETE /group/{groupId}/member/{groupMemberId}` */
+  async removeMember(groupId, groupMemberId) {
+    await this.request('DELETE', `/group/${seg(groupId)}/member/${seg(groupMemberId)}`);
+  }
+
+  /** `PATCH /group/{groupId}/member/{groupMemberId}/call-receive` */
+  updateMemberCallReceive(groupId, groupMemberId, body) {
+    return this.request('PATCH', `/group/${seg(groupId)}/member/${seg(groupMemberId)}/call-receive`, { body });
+  }
+
+  /** `GET /group/{groupId}/budget` — monthly spending limit. */
+  getBudget(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/budget`);
+  }
+
+  /** `PUT /group/{groupId}/budget` */
+  setBudget(groupId, body) {
+    return this.request('PUT', `/group/${seg(groupId)}/budget`, { body });
+  }
+
+  /** `GET /group/{groupId}/call-announcement` — recording notice settings. */
+  getCallAnnouncement(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/call-announcement`);
+  }
+
+  /** `PUT /group/{groupId}/call-announcement` */
+  setCallAnnouncement(groupId, body) {
+    return this.request('PUT', `/group/${seg(groupId)}/call-announcement`, { body });
+  }
+
+  /** `DELETE /group/{groupId}/call-announcement/audio` */
+  async deleteCallAnnouncementAudio(groupId) {
+    await this.request('DELETE', `/group/${seg(groupId)}/call-announcement/audio`);
+  }
+
+  // ------------------------------------------------------------ numbers
+
+  /** `GET /group/{groupId}/numbers/quote` — price of one more number. */
+  getNumberQuote(groupId, query = {}) {
+    return this.request('GET', `/group/${seg(groupId)}/numbers/quote`, { query });
+  }
+
+  /** `POST /group/{groupId}/numbers` — add a number to the group (paid). */
+  addNumber(groupId, body = {}) {
+    return this.request('POST', `/group/${seg(groupId)}/numbers`, { body });
+  }
+
+  /** `DELETE /group/{groupId}/numbers/{number}` — give a number back. Cannot be undone. */
+  async releaseNumber(groupId, number) {
+    await this.request('DELETE', `/group/${seg(groupId)}/numbers/${seg(number)}`);
+  }
+
+  /** `GET /group/{groupId}/numbers/{number}/routing` — where inbound calls go. */
+  getNumberRouting(groupId, number) {
+    return this.request('GET', `/group/${seg(groupId)}/numbers/${seg(number)}/routing`);
+  }
+
+  /** `PUT /group/{groupId}/numbers/{number}/routing` */
+  setNumberRouting(groupId, number, body) {
+    return this.request('PUT', `/group/${seg(groupId)}/numbers/${seg(number)}/routing`, { body });
+  }
+
+  /** `POST /group/{groupId}/numbers/{number}/routing/test` */
+  testNumberRouting(groupId, number, body = {}) {
+    return this.request('POST', `/group/${seg(groupId)}/numbers/${seg(number)}/routing/test`, { body });
+  }
+
+  // ------------------------------------------------------------ agents
+
+  /** `POST /group/{groupId}/agent` */
+  createAgent(groupId, body) {
+    return this.request('POST', `/group/${seg(groupId)}/agent`, { body });
+  }
+
+  /** `PATCH /group/{groupId}/agent/{agentId}` */
+  updateAgent(groupId, agentId, body) {
+    return this.request('PATCH', `/group/${seg(groupId)}/agent/${seg(agentId)}`, { body });
+  }
+
+  /** `DELETE /group/{groupId}/agent/{agentId}` */
+  async deleteAgent(groupId, agentId) {
+    await this.request('DELETE', `/group/${seg(groupId)}/agent/${seg(agentId)}`);
+  }
+
+  /** `GET /group/{groupId}/agent/{agentId}/revision` */
+  listAgentRevisions(groupId, agentId, query = {}) {
+    return this.request('GET', `/group/${seg(groupId)}/agent/${seg(agentId)}/revision`, { query });
+  }
+
+  /** `GET /group/{groupId}/voice-model` — voices an agent can use. */
+  listVoiceModels(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/voice-model`);
+  }
+
+  /** `GET /group/{groupId}/agent/{agentId}/channel` — numbers this agent answers. */
+  listAgentChannels(groupId, agentId) {
+    return this.request('GET', `/group/${seg(groupId)}/agent/${seg(agentId)}/channel`);
+  }
+
+  /** `PUT /group/{groupId}/agent/{agentId}/channel` */
+  setAgentChannels(groupId, agentId, body) {
+    return this.request('PUT', `/group/${seg(groupId)}/agent/${seg(agentId)}/channel`, { body });
+  }
+
+  /** `GET /group/{groupId}/agent/{agentId}/manual` */
+  listAgentManuals(groupId, agentId) {
+    return this.request('GET', `/group/${seg(groupId)}/agent/${seg(agentId)}/manual`);
+  }
+
+  /** `POST /group/{groupId}/agent/{agentId}/manual` */
+  createAgentManual(groupId, agentId, body) {
+    return this.request('POST', `/group/${seg(groupId)}/agent/${seg(agentId)}/manual`, { body });
+  }
+
+  /** `PATCH /group/{groupId}/agent/{agentId}/manual/{manualId}` */
+  updateAgentManual(groupId, agentId, manualId, body) {
+    return this.request('PATCH', `/group/${seg(groupId)}/agent/${seg(agentId)}/manual/${seg(manualId)}`, { body });
+  }
+
+  /** `DELETE /group/{groupId}/agent/{agentId}/manual/{manualId}` */
+  async deleteAgentManual(groupId, agentId, manualId) {
+    await this.request('DELETE', `/group/${seg(groupId)}/agent/${seg(agentId)}/manual/${seg(manualId)}`);
+  }
+
+  /** `GET /group/{groupId}/agent/{agentId}/tool` */
+  listAgentTools(groupId, agentId) {
+    return this.request('GET', `/group/${seg(groupId)}/agent/${seg(agentId)}/tool`);
+  }
+
+  /** `POST /group/{groupId}/agent/{agentId}/tool` */
+  createAgentTool(groupId, agentId, body) {
+    return this.request('POST', `/group/${seg(groupId)}/agent/${seg(agentId)}/tool`, { body });
+  }
+
+  /** `PATCH /group/{groupId}/agent/{agentId}/tool/{toolId}` */
+  updateAgentTool(groupId, agentId, toolId, body) {
+    return this.request('PATCH', `/group/${seg(groupId)}/agent/${seg(agentId)}/tool/${seg(toolId)}`, { body });
+  }
+
+  /** `POST /group/{groupId}/agent/{agentId}/tool/{toolId}/refresh` */
+  refreshAgentTool(groupId, agentId, toolId) {
+    return this.request('POST', `/group/${seg(groupId)}/agent/${seg(agentId)}/tool/${seg(toolId)}/refresh`);
+  }
+
+  /** `POST /group/{groupId}/agent/{agentId}/tool/{toolId}/test` */
+  testAgentTool(groupId, agentId, toolId, body = {}) {
+    return this.request('POST', `/group/${seg(groupId)}/agent/${seg(agentId)}/tool/${seg(toolId)}/test`, { body });
+  }
+
+  /** `DELETE /group/{groupId}/agent/{agentId}/tool/{toolId}` */
+  async deleteAgentTool(groupId, agentId, toolId) {
+    await this.request('DELETE', `/group/${seg(groupId)}/agent/${seg(agentId)}/tool/${seg(toolId)}`);
+  }
+
+  // ------------------------------------------------------------ calls
+
+  /** `POST /group/{groupId}/ai-outbound/calls/{requestId}/recording/stop` */
+  stopAiOutboundRecording(groupId, requestId) {
+    return this.request('POST', `/group/${seg(groupId)}/ai-outbound/calls/${seg(requestId)}/recording/stop`);
+  }
+
+  /** `GET /group/{groupId}/calls/{callId}/events` — timeline of one call. */
+  listCallEvents(groupId, callId, query = {}) {
+    return this.request('GET', `/group/${seg(groupId)}/calls/${seg(callId)}/events`, { query });
+  }
+
+  /** `DELETE /group/{groupId}/call-history/{callHistoryId}` — cannot be undone. */
+  async deleteCallHistory(groupId, callHistoryId) {
+    await this.request('DELETE', `/group/${seg(groupId)}/call-history/${seg(callHistoryId)}`);
+  }
+
+  /** `POST /group/{groupId}/call-history/counterpart-erasure` — erase one caller's records. */
+  eraseCounterpartRecords(groupId, body) {
+    return this.request('POST', `/group/${seg(groupId)}/call-history/counterpart-erasure`, { body });
+  }
+
+  /** `GET /group/{groupId}/call-record-privacy` — recording, masking and retention settings. */
+  getCallRecordPrivacy(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/call-record-privacy`);
+  }
+
+  /** `PUT /group/{groupId}/call-record-privacy` */
+  setCallRecordPrivacy(groupId, body) {
+    return this.request('PUT', `/group/${seg(groupId)}/call-record-privacy`, { body });
+  }
+
+  /** `GET /group/{groupId}/message-retention` */
+  getMessageRetention(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/message-retention`);
+  }
+
+  /** `PUT /group/{groupId}/message-retention` */
+  setMessageRetention(groupId, body) {
+    return this.request('PUT', `/group/${seg(groupId)}/message-retention`, { body });
+  }
+
+  // ------------------------------------------------------------ media stream
+
+  /** `POST /group/{groupId}/media-stream/calls` — outbound call whose audio goes to your WebSocket. */
+  createMediaStreamCall(groupId, body) {
+    return this.request('POST', `/group/${seg(groupId)}/media-stream/calls`, { body });
+  }
+
+  /** `GET /group/{groupId}/media-stream/calls/{callId}` */
+  getMediaStreamCall(groupId, callId) {
+    return this.request('GET', `/group/${seg(groupId)}/media-stream/calls/${seg(callId)}`);
+  }
+
+  /** `POST /group/{groupId}/media-stream/calls/{callId}/termination` */
+  terminateMediaStreamCall(groupId, callId) {
+    return this.request('POST', `/group/${seg(groupId)}/media-stream/calls/${seg(callId)}/termination`);
+  }
+
+  /** `POST /group/{groupId}/media-stream/calls/{callId}/transfer` */
+  transferMediaStreamCall(groupId, callId, body) {
+    return this.request('POST', `/group/${seg(groupId)}/media-stream/calls/${seg(callId)}/transfer`, { body });
+  }
+
+  /** `GET /group/{groupId}/media-stream/inbound` — numbers whose inbound audio is streamed. */
+  listMediaStreamInbound(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/media-stream/inbound`);
+  }
+
+  /** `PUT /group/{groupId}/media-stream/inbound/{number}` */
+  setMediaStreamInbound(groupId, number, body) {
+    return this.request('PUT', `/group/${seg(groupId)}/media-stream/inbound/${seg(number)}`, { body });
+  }
+
+  /** `DELETE /group/{groupId}/media-stream/inbound/{number}` */
+  async deleteMediaStreamInbound(groupId, number) {
+    await this.request('DELETE', `/group/${seg(groupId)}/media-stream/inbound/${seg(number)}`);
+  }
+
+  // ------------------------------------------------------------ SIP trunks
+
+  /** `GET /group/{groupId}/sip-trunks` */
+  listSipTrunks(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/sip-trunks`);
+  }
+
+  /** `POST /group/{groupId}/sip-trunks` — the password is shown only in this response. */
+  createSipTrunk(groupId, body) {
+    return this.request('POST', `/group/${seg(groupId)}/sip-trunks`, { body });
+  }
+
+  /** `PATCH /group/{groupId}/sip-trunks/{trunkId}` */
+  updateSipTrunk(groupId, trunkId, body) {
+    return this.request('PATCH', `/group/${seg(groupId)}/sip-trunks/${seg(trunkId)}`, { body });
+  }
+
+  /** `POST /group/{groupId}/sip-trunks/{trunkId}/credential/reissue` — the old password stops working. */
+  reissueSipTrunkCredential(groupId, trunkId) {
+    return this.request('POST', `/group/${seg(groupId)}/sip-trunks/${seg(trunkId)}/credential/reissue`);
+  }
+
+  /** `DELETE /group/{groupId}/sip-trunks/{trunkId}` */
+  async deleteSipTrunk(groupId, trunkId) {
+    await this.request('DELETE', `/group/${seg(groupId)}/sip-trunks/${seg(trunkId)}`);
+  }
+
+  // ------------------------------------------------------------ group webhooks
+
+  /** `GET /group/{groupId}/webhook` — webhooks of one group (project). */
+  listGroupWebhooks(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/webhook`);
+  }
+
+  /** `PUT /group/{groupId}/webhook` — create or replace the URL of one event type. */
+  setGroupWebhook(groupId, body) {
+    return this.request('PUT', `/group/${seg(groupId)}/webhook`, { body });
+  }
+
+  /** `DELETE /group/{groupId}/webhook/{eventType}` */
+  async deleteGroupWebhook(groupId, eventType) {
+    await this.request('DELETE', `/group/${seg(groupId)}/webhook/${seg(eventType)}`);
+  }
+
+  /** `POST /group/{groupId}/webhook/test` */
+  testGroupWebhook(groupId, body) {
+    return this.request('POST', `/group/${seg(groupId)}/webhook/test`, { body });
+  }
+
+  /** `GET /group/{groupId}/webhook/secret` */
+  getGroupWebhookSecret(groupId) {
+    return this.request('GET', `/group/${seg(groupId)}/webhook/secret`);
+  }
+
+  /** `POST /group/{groupId}/webhook/secret/rotate` */
+  rotateGroupWebhookSecret(groupId) {
+    return this.request('POST', `/group/${seg(groupId)}/webhook/secret/rotate`);
+  }
+
+  // ------------------------------------------------------------ Kakao
+
+  /** `GET /message/kakao/templates` — AlimTalk templates you can send. */
+  listKakaoTemplates(query = {}) {
+    return this.request('GET', '/message/kakao/templates', { query });
+  }
+
+  /** `POST /message/kakao/send` — send an AlimTalk (paid). */
+  sendKakaoMessage(body) {
+    return this.request('POST', '/message/kakao/send', { body });
+  }
+
+  /** `GET /message/kakao/send-result/{chatId}` */
+  getKakaoMessageResult(chatId, query = {}) {
+    return this.request('GET', `/message/kakao/send-result/${seg(chatId)}`, { query });
+  }
+
+  /** `GET /message/kakao/messages` */
+  listKakaoMessages(query = {}) {
+    return this.request('GET', '/message/kakao/messages', { query });
+  }
+
+  // ------------------------------------------------------------ chat
+
+  /** `GET /chat` — messages of a chat room. */
+  listChats(query = {}) {
+    return this.request('GET', '/chat', { query });
+  }
+
+  /** `POST /chat` */
+  sendChat(body) {
+    return this.request('POST', '/chat', { body });
+  }
+
+  /** `GET /chat-room` */
+  listChatRooms(query = {}) {
+    return this.request('GET', '/chat-room', { query });
+  }
+
+  /** `GET /chat-room/{chatRoomId}` */
+  getChatRoom(chatRoomId, query = {}) {
+    return this.request('GET', `/chat-room/${seg(chatRoomId)}`, { query });
+  }
+
+  /** `POST /chat-room` */
+  createChatRoom(body) {
+    return this.request('POST', '/chat-room', { body });
+  }
+
+  /** `DELETE /chat-room/{chatRoomId}` */
+  async deleteChatRoom(chatRoomId) {
+    await this.request('DELETE', `/chat-room/${seg(chatRoomId)}`);
+  }
+
+  /** `PUT /web-chat/suggestions` */
+  setWebChatSuggestions(body) {
+    return this.request('PUT', '/web-chat/suggestions', { body });
+  }
+
+  // ------------------------------------------------------------ billing
+
+  /** `GET /payment/credit/summary` — remaining credit. */
+  getCreditSummary() {
+    return this.request('GET', '/payment/credit/summary');
+  }
+
+  /** `GET /payment/credit/history` */
+  listCreditHistory(query = {}) {
+    return this.request('GET', '/payment/credit/history', { query });
+  }
+
+  /** `GET /payment/group/{groupId}/usage` — calls, messages and AI usage of one group. */
+  getGroupUsage(groupId, query = {}) {
+    return this.request('GET', `/payment/group/${seg(groupId)}/usage`, { query });
   }
 }
 
