@@ -45,6 +45,7 @@ __all__ = [
     "StreamEvent",
     "alaw_to_pcm16",
     "VoiceServiceError",
+    "anthropic_chat",
     "deepgram_agent",
     "deepgram_stt",
     "elevenlabs_agent",
@@ -719,6 +720,7 @@ def openai_realtime(
 from ._voice_models import deepgram_agent, elevenlabs_agent, gemini_live  # noqa: E402
 from ._voice_tools import tool  # noqa: E402,F401
 from ._voice_mcp import McpError, mcp_tools  # noqa: E402,F401
+from ._voice_anthropic import anthropic_chat  # noqa: E402,F401
 from ._voice_pipeline import (  # noqa: E402,F401
     VoiceServiceError,
     deepgram_stt,

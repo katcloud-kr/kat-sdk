@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "katcloud"
-version = "0.8.0"
+version = "0.9.0"
 description = "KAT Cloud API Python SDK"
 readme = "README.md"
 license = { text = "MIT" }
@@ -16,6 +16,9 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Typing :: Typed",
 ]
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.60"]
 
 [project.urls]
 Homepage = "https://katcloud.kr"

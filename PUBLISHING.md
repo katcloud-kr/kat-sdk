@@ -73,3 +73,9 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 
 - `mcp_tools` / `mcpTools`: MCP 서버(streamable HTTP)의 도구 목록을 불러와 통화 중 도구로 쓴다. Python `katcloud/_voice_mcp.py`, Node `node/voice-mcp.js`. 운영 KAT MCP 서버(api.katcloud.kr/mcp)의 읽기 도구로 확인.
 - 0.7.0 메모 보충: Node `pipeline` 도 실제 OpenAI 세 부품 + 가짜 전화로 끝까지 확인했다(12/5).
+
+## 0.9.0 (2026-12-05) 메모
+
+- `anthropic_chat` / `anthropicChat`: pipeline 의 글 모델로 Claude. Anthropic 공식 SDK 를 선택 의존성으로 쓴다(Python extra `katcloud[anthropic]`, Node 는 선택 peer 의존성 `@anthropic-ai/sdk`). 패키지가 없으면 쓸 때 설치 안내 오류가 난다. 나머지는 여전히 의존성 0.
+- 기본 모델 `claude-opus-5-5`, `effort` 기본 `low`(전화는 첫마디가 빨라야 해서). 도구를 부른 답은 Claude 가 쓴 그대로(생각 블록 포함) 보관했다가 다음 요청에 돌려준다. 거절(`refusal`)은 오류로 알리고, `max_tokens` 로 잘린 답의 도구 호출은 실행하지 않는다.
+- 시험: 가짜 클라이언트 단위 테스트(Python·Node). 실제 Claude 키 시험은 이 메모 작성 시점에 하지 않았다.
