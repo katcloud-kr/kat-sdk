@@ -57,7 +57,30 @@ await new MediaStreamServer(
 ).start();
 ```
 
-`openaiRealtime` 은 모델이 통화를 스스로 끊을 수 있습니다(기본 켜짐, `hangup: false` 로 끔). `transferTo: ['01012345678']` 을 주면 받는 전화에서 모델이 사람에게 통화를 넘길 수 있습니다.
+### 도구, 끊기, 사람에게 넘기기
+
+네 처리기 모두 같은 옵션을 받습니다.
+
+```js
+const handler = openaiRealtime({
+  apiKey: '...',
+  instructions: '가게 상담원입니다.',
+  tools: [
+    {
+      name: 'check_order',
+      description: '주문 상태를 확인한다.',
+      parameters: { type: 'object', properties: { order_id: { type: 'string' } }, required: ['order_id'] },
+      handler: async ({ order_id }, call) => '배송 완료',
+    },
+  ],
+  transferTo: ['01012345678'], // 받는 전화에서 사람에게 넘기기
+});
+```
+
+- `tools`: 모델이 부를 내 함수입니다. `handler` 가 돌려준 값은 모델에게 전달되고, 오류가 나면 그 내용을 모델이 듣습니다.
+- 끊기: 모델이 통화를 스스로 끊습니다(기본 켜짐, `hangup: false` 로 끔). 작별 인사가 다 재생된 뒤 끊습니다.
+- `transferTo`: 받는 전화에서 모델이 사람에게 통화를 넘깁니다. 아무도 받지 않으면 모델에게 돌아옵니다.
+- ElevenLabs 는 도구 정의를 ElevenLabs 화면의 에이전트(client tool)에 두고, 여기서는 같은 이름의 `handler` 가 실행만 합니다.
 
 ## 0.2.0 에서 늘어난 것
 

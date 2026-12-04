@@ -56,3 +56,8 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 
 - `openai_realtime` / `openaiRealtime` 에 끊기(`hang_up`)와 사람에게 넘기기(`transfer_call`) 도구 추가. 모델의 말이 다 재생된 뒤(mark) 실행한다.
 - 12/4 실통화 시험: OpenAI gpt-realtime-2.1 로 Python·Node 각 한 통(대화·끼어들기 정상). 끊기는 실제 모델 + 가짜 전화로 확인, 넘기기는 단위 테스트만. Gemini·ElevenLabs·Deepgram 은 실제 키로 아직 시험하지 않았다.
+
+## 0.6.0 (2026-12-04) 메모
+
+- 네 모델 연결 모두에 `tools`(내 함수), 끊기(`hang_up`), 넘기기(`transfer_call`). Python 은 함수 서명에서 도구 정의를 만든다(`katcloud/_voice_tools.py`), Node 는 `{ name, description, parameters, handler }`.
+- 실제 모델 + 가짜 전화 시험(12/4): OpenAI·Gemini 에서 내 함수 호출 → 결과로 답변 → 끊기까지 확인. Deepgram·ElevenLabs 의 도구 메시지 형식은 문서 기준이고 실제 키로는 시험하지 않았다.

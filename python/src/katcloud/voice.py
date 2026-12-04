@@ -50,6 +50,7 @@ __all__ = [
     "pcm16_to_alaw",
     "pcm16_to_ulaw",
     "resample_pcm16",
+    "tool",
     "ulaw_to_pcm16",
 ]
 
@@ -544,26 +545,9 @@ class MediaStreamServer:
 
 # ---------------------------------------------------------------- speech-to-speech bridge
 
+from ._voice_tools import MARK_PREFIX as _MARK_PREFIX, TRANSFER_FAILED, Toolbox  # noqa: E402
+
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
-_MARK_PREFIX = "katcloud:"
-_HANGUP_TOOL = {
-    "type": "function",
-    "name": "hang_up",
-    "description": (
-        "End the phone call. Use it when the caller asks to hang up or the conversation is finished. "
-        "Say a short goodbye first, in the same turn, then call this."
-    ),
-    "parameters": {"type": "object", "properties": {}},
-}
-_TRANSFER_TOOL = {
-    "type": "function",
-    "name": "transfer_call",
-    "description": (
-        "Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help. "
-        "Tell the caller you are connecting them first, in the same turn, then call this."
-    ),
-    "parameters": {"type": "object", "properties": {}},
-}
 
 
 def _merge(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
@@ -588,6 +572,7 @@ def openai_realtime(
     ssl: Any = None,
     hangup: bool = True,
     transfer_to: Optional[List[Any]] = None,
+    tools: Optional[List[Any]] = None,
 ) -> Handler:
     """A call handler that connects the caller to an OpenAI Realtime model.
 
@@ -605,6 +590,9 @@ def openai_realtime(
     ``transfer_to``: phone numbers (or ``{"number", "timeoutSec"}``) the model
     may hand the call to with a ``transfer_call`` tool. Inbound calls only; if
     nobody answers, the call returns to the model.
+    ``tools``: your own functions the model may call. The name, the docstring
+    and the type hints become the tool definition; the return value is given
+    back to the model. A parameter named ``call`` receives the :class:`Call`.
     """
 
     async def handler(call: Call) -> None:
@@ -623,42 +611,43 @@ def openai_realtime(
             config["audio"]["output"]["voice"] = voice
         if session:
             _merge(config, session)
-        own_tools = []
-        if hangup:
-            own_tools.append(_HANGUP_TOOL)
-        if transfer_to and call.direction != "outbound":
-            own_tools.append(_TRANSFER_TOOL)
-        if own_tools:
-            config["tools"] = list(config.get("tools") or []) + own_tools
-        pending = {"action": None}  # tool the model called; carried out once its words have played
+        toolbox = Toolbox(call, tools, hangup, transfer_to)
+        if toolbox.specs:
+            config["tools"] = list(config.get("tools") or []) + [dict(spec, type="function") for spec in toolbox.specs]
+        idle = asyncio.Event()  # no response in progress, so a new one may be requested
+        idle.set()
 
         async def send(message: Dict[str, Any]) -> None:
             await model_ws.send(json.dumps(message, separators=(",", ":")))
 
+        async def say(text: str) -> None:
+            item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+            await send({"type": "conversation.item.create", "item": item})
+            await send({"type": "response.create"})
+
+        async def answer(item: Dict[str, Any], follow_up: bool) -> None:
+            output = await toolbox.run(item["name"], item.get("arguments"))
+            await send(
+                {
+                    "type": "conversation.item.create",
+                    "item": {"type": "function_call_output", "call_id": item.get("call_id"), "output": output},
+                }
+            )
+            if follow_up:  # let the model speak about the result
+                await idle.wait()
+                await send({"type": "response.create"})
+
         async def phone_to_model() -> None:
             async for event in call:
-                if event.type == "media" and event.payload:
-                    await send({"type": "input_audio_buffer.append", "audio": event.payload})
-                elif event.type == "mark" and event.name == _MARK_PREFIX + "hang_up":
-                    return  # returning ends the handler, which hangs up
-                elif event.type == "mark" and event.name == _MARK_PREFIX + "transfer_call":
-                    await call.transfer(*(transfer_to or []), on_fail="resume")
-                elif event.type == "transfer.failed":
-                    await send(
-                        {
-                            "type": "conversation.item.create",
-                            "item": {
-                                "type": "message",
-                                "role": "user",
-                                "content": [
-                                    {"type": "input_text", "text": "(System: the transfer failed, nobody answered. Tell the caller.)"}
-                                ],
-                            },
-                        }
-                    )
-                    await send({"type": "response.create"})
-                elif event.type == "stop":
+                if event.type == "media":
+                    if event.payload:
+                        await send({"type": "input_audio_buffer.append", "audio": event.payload})
+                    continue
+                result = await toolbox.phone_event(event)
+                if result == "end":
                     return
+                if result == "transfer_failed":
+                    await say(TRANSFER_FAILED)
 
         async def model_to_phone() -> None:
             while True:
@@ -672,22 +661,22 @@ def openai_realtime(
                 kind = event.get("type")
                 if kind in ("response.output_audio.delta", "response.audio.delta"):
                     if event.get("delta"):
+                        toolbox.heard_audio()
                         await call.send_audio_base64(event["delta"])
                 elif kind == "input_audio_buffer.speech_started":
                     await call.clear()
+                elif kind == "response.created":
+                    idle.clear()
                 elif kind == "response.output_item.done":
                     item = event.get("item") or {}
-                    if item.get("type") == "function_call" and item.get("name") in ("hang_up", "transfer_call"):
-                        pending["action"] = item["name"]
-                        await send(
-                            {
-                                "type": "conversation.item.create",
-                                "item": {"type": "function_call_output", "call_id": item.get("call_id"), "output": "ok"},
-                            }
-                        )
-                elif kind == "response.done" and pending["action"]:
-                    action, pending["action"] = pending["action"], None
-                    await call.mark(_MARK_PREFIX + action)  # comes back once everything said so far has played
+                    if item.get("type") == "function_call" and toolbox.knows(item.get("name")):
+                        if toolbox.is_action(item["name"]):
+                            await answer(item, False)
+                        else:
+                            toolbox.spawn(answer(item, True))
+                elif kind == "response.done":
+                    idle.set()
+                    await toolbox.turn_done()  # the mark comes back once everything said so far has played
                 if on_event is not None:
                     result = on_event(call, event)
                     if asyncio.iscoroutine(result):
@@ -712,9 +701,11 @@ def openai_realtime(
                 if error is not None and not isinstance(error, _ws.WebSocketClosed):
                     raise error
         finally:
+            toolbox.close()
             await model_ws.close(1000)
 
     return handler
 
 
 from ._voice_models import deepgram_agent, elevenlabs_agent, gemini_live  # noqa: E402
+from ._voice_tools import tool  # noqa: E402,F401
