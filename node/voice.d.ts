@@ -287,3 +287,16 @@ export declare function pipeline(opts: {
   onEvent?: (call: Call, event: PipelineEvent) => any;
   maxToolRounds?: number;
 }): CallHandler;
+
+// ---- Tools from an MCP server
+
+export declare class McpError extends Error {}
+
+/**
+ * Fetch the tools of an MCP server (streamable HTTP) for use as `tools`. Call it once at startup.
+ * `only` keeps just the named tools: a voice model works best with a handful of tools.
+ */
+export declare function mcpTools(
+  url: string,
+  opts?: { headers?: Record<string, string>; only?: string[]; timeoutMs?: number },
+): Promise<VoiceTool[]>;

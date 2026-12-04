@@ -68,3 +68,8 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - 끊기·넘기기는 글 모델이 말과 도구 호출을 한 답에 같이 내지 않는 경우가 많아, 마지막 말을 도구 인자 `message` 로 받아 SDK 가 말한 뒤 실행한다.
 - 시험: 실제 OpenAI 세 부품 + 가짜 전화로 Python 에서 인식 → 도구 → 답변 → 끊기 확인(12/5). Node 와 Deepgram·ElevenLabs 부품은 가짜 서버 단위 테스트만.
 - Anthropic 글 모델 부품은 아직 없다(공식 SDK 를 선택 의존성으로 쓰는 방식으로 추가 예정).
+
+## 0.8.0 (2026-12-05) 메모
+
+- `mcp_tools` / `mcpTools`: MCP 서버(streamable HTTP)의 도구 목록을 불러와 통화 중 도구로 쓴다. Python `katcloud/_voice_mcp.py`, Node `node/voice-mcp.js`. 운영 KAT MCP 서버(api.katcloud.kr/mcp)의 읽기 도구로 확인.
+- 0.7.0 메모 보충: Node `pipeline` 도 실제 OpenAI 세 부품 + 가짜 전화로 끝까지 확인했다(12/5).
