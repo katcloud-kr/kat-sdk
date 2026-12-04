@@ -10,6 +10,8 @@ import time
 import typing
 from typing import Any, Callable, Dict, List, Optional
 
+from ._voice_trace import trace_of
+
 MARK_PREFIX = "katcloud:"
 HANGUP = {
     "name": "hang_up",
@@ -123,6 +125,7 @@ class Toolbox:
 
     def __init__(self, call: Any, tools: Any, hangup: bool, transfer_to: Any, quiet_seconds: float = 8.0) -> None:
         self.call = call
+        self.trace = trace_of(call)
         self.transfer_to = list(transfer_to or [])
         self.quiet_seconds = quiet_seconds
         self.tools: Dict[str, Dict[str, Any]] = {}
@@ -155,23 +158,30 @@ class Toolbox:
         """Run one tool and return its result as text. Errors come back as text too, for the model to read."""
         if self.is_action(name):
             self.pending = name
+            self.trace.event(name + " requested")
             if self._settle is None:
                 self._settle = asyncio.ensure_future(self._wait_quiet())
             return "ok"
         spec = self.tools.get(name)
         if spec is None:
+            self.trace.event("unknown tool", 30, tool=name)
             return "error: unknown tool %s" % name
-        try:
-            if isinstance(arguments, str):
-                arguments = json.loads(arguments) if arguments.strip() else {}
-            kwargs = dict(arguments or {})
-            if spec["wants_call"]:
-                kwargs["call"] = self.call
-            result = spec["handler"](**kwargs)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception as error:  # the model should hear about it rather than the call dying
-            return "error: %s" % (error or type(error).__name__)
+        started = time.monotonic()
+        with self.trace.span("katcloud.tool", tool=name) as span:
+            try:
+                if isinstance(arguments, str):
+                    arguments = json.loads(arguments) if arguments.strip() else {}
+                kwargs = dict(arguments or {})
+                if spec["wants_call"]:
+                    kwargs["call"] = self.call
+                result = spec["handler"](**kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+            except Exception as error:  # the model should hear about it rather than the call dying
+                span.error(error)
+                self.trace.event("tool failed", 30, tool=name, ms=int((time.monotonic() - started) * 1000), error=repr(error))
+                return "error: %s" % (error or type(error).__name__)
+        self.trace.event("tool", tool=name, ms=int((time.monotonic() - started) * 1000))
         if result is None:
             return "ok"
         return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
@@ -209,10 +219,13 @@ class Toolbox:
         if event.type == "stop":
             return "end"
         if event.type == "mark" and event.name == MARK_PREFIX + "hang_up":
+            self.trace.event("hanging up")
             return "end"  # the handler returns, which hangs up
         if event.type == "mark" and event.name == MARK_PREFIX + "transfer_call":
+            self.trace.event("transferring", numbers=len(self.transfer_to))
             await self.call.transfer(*self.transfer_to, on_fail="resume")
         elif event.type == "transfer.failed":
+            self.trace.event("transfer failed", 30)
             return "transfer_failed"
         return None
 

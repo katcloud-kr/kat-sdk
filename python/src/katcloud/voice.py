@@ -36,6 +36,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from . import _ws
+from ._voice_trace import trace_of
 from .webhook import DEFAULT_TOLERANCE_SECONDS, SecretArg, verify_signature
 
 __all__ = [
@@ -500,13 +501,19 @@ class MediaStreamServer:
         handler_task: Optional["asyncio.Task[Any]"] = None
 
         async def run_handler(c: Call) -> None:
+            trace = trace_of(c)
+            trace.start()
+            failure: Optional[BaseException] = None
             try:
-                await self.handler(c)
+                with trace.active():
+                    await self.handler(c)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
+                failure = e
                 self._report(e)
             finally:
+                trace.finish(failure)
                 c.ended = True
                 await ws.close(1000)
 

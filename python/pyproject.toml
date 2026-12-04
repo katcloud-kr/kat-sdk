@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "katcloud"
-version = "0.9.0"
+version = "0.10.0"
 description = "KAT Cloud API Python SDK"
 readme = "README.md"
 license = { text = "MIT" }
@@ -19,6 +19,7 @@ classifiers = [
 
 [project.optional-dependencies]
 anthropic = ["anthropic>=0.60"]
+otel = ["opentelemetry-api>=1.20"]
 
 [project.urls]
 Homepage = "https://katcloud.kr"

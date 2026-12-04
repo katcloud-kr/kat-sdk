@@ -11,6 +11,7 @@ import asyncio
 import json
 import re
 import ssl as _ssl
+import time
 import urllib.parse
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
@@ -484,18 +485,39 @@ def pipeline(
                 if asyncio.iscoroutine(result):
                     await result
 
+        trace = toolbox.trace
+        timing: Dict[str, Any] = {"since": None, "span": None}
+
         async def speak(text: str) -> None:
             if not text.strip():
                 return
             await notify({"type": "speech", "text": text})
+            trace.debug("saying %r", text)
             async for audio in tts.stream(text, call):
+                if timing["since"] is not None:
+                    ms = int((time.monotonic() - timing["since"]) * 1000)
+                    timing["since"] = None
+                    trace.event("first audio", ms=ms)
+                    if timing["span"] is not None:
+                        timing["span"].set("first_audio_ms", ms)
                 toolbox.heard_audio()
                 await call.send_audio(audio)
 
         async def respond() -> None:
+            with trace.span("katcloud.turn") as span:
+                timing["span"] = span
+                try:
+                    await answer(span)
+                finally:
+                    timing["span"] = None
+
+        async def answer(span: Any) -> None:
             said = ""
+            rounds = 0
             try:
                 for _ in range(max_tool_rounds + 1):
+                    rounds += 1
+                    span.set("model_requests", rounds)
                     said, buffer, tool_calls = "", "", []
                     async for kind, value in llm.stream(history, specs):
                         if kind == "text":
@@ -534,11 +556,15 @@ def pipeline(
                         break  # hanging up or transferring: nothing more to say
                 await toolbox.turn_done()
             except asyncio.CancelledError:
+                span.set("interrupted", True)
+                trace.debug("interrupted")
                 _drop_unanswered_tool_calls(history)
                 if said.strip():  # keep what the caller actually heard
                     history.append({"role": "assistant", "content": said.strip()})
                 raise
             except Exception as error:
+                span.error(error)
+                trace.event("turn failed", 30, error=repr(error))
                 _drop_unanswered_tool_calls(history)
                 await notify({"type": "error", "error": error})
 
@@ -583,6 +609,8 @@ def pipeline(
                         await interrupt()
                         await call.clear()
                 elif kind == "transcript" and value:
+                    trace.debug("heard %r", value)
+                    timing["since"] = time.monotonic()
                     await notify({"type": "transcript", "text": value})
                     await interrupt()
                     history.append({"role": "user", "content": value})

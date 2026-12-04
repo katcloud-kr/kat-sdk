@@ -13,6 +13,7 @@
 // KAT Cloud only connects to public wss:// addresses: put this server behind a TLS
 // proxy, or pass `tls: { key, cert }`.
 
+import { CallTrace, traceOf } from './voice-trace.js';
 import { createHash, randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -530,7 +531,8 @@ export class MediaStreamServer {
   /**
    * @param {(call: Call) => Promise<any> | any} handler
    * @param {{ host?: string, port?: number, path?: string, secret?: string | string[],
-   *   toleranceSeconds?: number, tls?: object, onError?: (error: any) => void }} [opts]
+   *   toleranceSeconds?: number, tls?: object, onError?: (error: any) => void,
+   *   logger?: { debug?: Function, info?: Function, warn?: Function } | null }} [opts]
    */
   constructor(handler, opts = {}) {
     this.handler = handler;
@@ -540,6 +542,7 @@ export class MediaStreamServer {
     this.secret = opts.secret ?? null;
     this.toleranceSeconds = opts.toleranceSeconds ?? 300;
     this.onError = opts.onError ?? null;
+    this.logger = opts.logger; // undefined: KATCLOUD_DEBUG decides
     this._connections = new Set();
     this._server = createWebSocketServer({ tls: opts.tls, check: (req) => this._check(req) }, (ws, req) => {
       this._connections.add(ws);
@@ -597,12 +600,17 @@ export class MediaStreamServer {
           call = new Call(ws, msg.start || {}, req.headers);
           if (!call.streamId) call.streamId = msg.streamSid || '';
           const current = call;
+          const trace = (current._trace = new CallTrace(current, this.logger));
+          trace.start();
           running = (async () => {
+            let failure = null;
             try {
-              await this.handler(current);
+              await trace.active(() => this.handler(current));
             } catch (e) {
+              failure = e;
               this._report(e);
             } finally {
+              trace.finish(failure);
               current.ended = true;
               ws.close(1000);
             }
@@ -685,6 +693,7 @@ const TRANSFER_FAILED = '(System: the transfer failed, nobody answered. Tell the
 class Toolbox {
   constructor(call, { tools, hangup = true, transferTo } = {}, quietMs = 8000) {
     this.call = call;
+    this.trace = traceOf(call);
     this.transferTo = transferTo ?? [];
     this.quietMs = quietMs;
     this.tools = new Map();
@@ -723,6 +732,7 @@ class Toolbox {
   async run(name, args) {
     if (this.isAction(name)) {
       this.pending = name;
+      this.trace.event(`${name} requested`);
       this.timer ??= setInterval(() => {
         // fallback for models that do not report the end of a turn
         if (this.pending && Date.now() - this.lastAudio >= this.quietMs) this.turnDone();
@@ -731,15 +741,24 @@ class Toolbox {
       return 'ok';
     }
     const tool = this.tools.get(name);
-    if (!tool) return `error: unknown tool ${name}`;
-    try {
-      if (typeof args === 'string') args = args.trim() ? JSON.parse(args) : {};
-      const result = await tool.handler(args ?? {}, this.call);
-      if (result === undefined || result === null) return 'ok';
-      return typeof result === 'string' ? result : JSON.stringify(result);
-    } catch (e) {
-      return `error: ${e?.message || e}`;
+    if (!tool) {
+      this.trace.event('unknown tool', { tool: name }, 'warn');
+      return `error: unknown tool ${name}`;
     }
+    const started = Date.now();
+    return this.trace.inSpan('katcloud.tool', { tool: name }, async (span) => {
+      try {
+        if (typeof args === 'string') args = args.trim() ? JSON.parse(args) : {};
+        const result = await tool.handler(args ?? {}, this.call);
+        this.trace.event('tool', { tool: name, ms: Date.now() - started });
+        if (result === undefined || result === null) return 'ok';
+        return typeof result === 'string' ? result : JSON.stringify(result);
+      } catch (e) {
+        span.error(e);
+        this.trace.event('tool failed', { tool: name, ms: Date.now() - started, error: e?.message ?? String(e) }, 'warn');
+        return `error: ${e?.message || e}`;
+      }
+    });
   }
 
   heardAudio() {
@@ -757,10 +776,17 @@ class Toolbox {
   /** Handle a non-audio event from the phone. Returns 'end', 'transfer_failed' or null. */
   phoneEvent(event) {
     if (event.type === 'stop') return 'end';
-    if (event.type === 'mark' && event.name === MARK_PREFIX + 'hang_up') return 'end'; // the handler returns = hang up
+    if (event.type === 'mark' && event.name === MARK_PREFIX + 'hang_up') {
+      this.trace.event('hanging up');
+      return 'end'; // the handler returns = hang up
+    }
     if (event.type === 'mark' && event.name === MARK_PREFIX + 'transfer_call') {
+      this.trace.event('transferring', { numbers: this.transferTo.length });
       this.call.transfer(this.transferTo, { onFail: 'resume' });
-    } else if (event.type === 'transfer.failed') return 'transfer_failed';
+    } else if (event.type === 'transfer.failed') {
+      this.trace.event('transfer failed', {}, 'warn');
+      return 'transfer_failed';
+    }
     return null;
   }
 

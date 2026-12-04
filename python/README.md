@@ -208,6 +208,17 @@ MediaStreamServer(handler, port=8765).run()
 
 각 처리기는 그 회사 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었습니다. 모델 이름과 세부 설정은 인자(`model`, `session`, `setup`, `init`, `settings`)로 바꾸고, `on_event(call, event)` 로 모델이 보내는 이벤트(대화 내용, 도구 호출)를 받습니다. 여기에 없는 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.
 
+## 통화 기록과 추적
+
+통화 시작·끝, 도구 호출(걸린 시간·실패), 끊기·넘기기, 첫 응답까지 걸린 시간을 표준 `logging` 의 `katcloud.voice` 로 남깁니다. 들은 말과 한 말은 DEBUG 에만 나옵니다.
+
+```python
+import logging
+logging.basicConfig(level=logging.INFO)   # 들은 말까지 보려면 DEBUG
+```
+
+`pip install "katcloud[otel]"` 로 OpenTelemetry 를 깔면 통화마다 `katcloud.call` span 이 생기고, 그 안에 대화 차례(`katcloud.turn`, 첫 응답 시간 포함)와 도구 실행(`katcloud.tool`) span 이 붙습니다. 내보내기(exporter)는 내 프로그램의 OpenTelemetry 설정을 따르고, 처리기(handler)가 통화 span 안에서 돌기 때문에 내 도구에서 만든 span 도 통화 아래에 붙습니다. 전화번호, 도구 인자, 대화 내용은 span 에 넣지 않습니다.
+
 ## 웹훅 서명 검증
 
 ```python
