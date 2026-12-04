@@ -65,6 +65,25 @@ kat.list_call_events(group_id, call_id)                    # 통화 이벤트
 kat.get_credit_summary()                                   # 남은 크레딧
 ```
 
+## 비동기로 쓰기
+
+`AsyncClient` 는 `Client` 와 메서드 이름이 같고 전부 `await` 로 부릅니다. 여러 요청을 동시에 보낼 수 있습니다.
+
+```python
+import asyncio
+from katcloud import AsyncClient
+
+async def main():
+    async with AsyncClient(api_key="zpa...") as kat:
+        groups, credit = await asyncio.gather(kat.list_groups(), kat.get_credit_summary())
+
+asyncio.run(main())
+```
+
+동시에 보내는 요청 수는 기본 10개이고 `AsyncClient(max_concurrency=20)` 으로 바꿉니다.
+
+통화 이벤트 조회(`list_call_events`)에는 AI 발신 요청 ID 가 아니라 통화 기록 ID(`callHistoryId`)를 넣습니다.
+
 ## 웹훅 서명 검증
 
 ```python
