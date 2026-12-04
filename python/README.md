@@ -165,6 +165,23 @@ handler = openai_realtime(
 - `transfer_to`: 받는 전화에서 모델이 사람에게 통화를 넘깁니다. 아무도 받지 않으면 모델에게 돌아옵니다.
 - ElevenLabs 는 도구 정의를 ElevenLabs 화면의 에이전트(client tool)에 두고, 여기서는 같은 이름의 함수가 실행만 합니다. 에이전트가 대화를 스스로 끝내면 마지막 말이 재생된 뒤 끊습니다.
 
+### 키패드 번호 누르기
+
+`dtmf=True` 를 주면 모델이 `send_dtmf` 도구로 키패드 번호를 누릅니다(기본 꺼짐). 거는 전화에서 상대 회사의 ARS 메뉴를 지나가거나 번호 입력을 요구받을 때 씁니다.
+
+```python
+handler = openai_realtime(
+    api_key="...",
+    instructions="병원 ARS 에 전화해 예약 창구로 연결한 뒤 예약을 확인합니다.",
+    dtmf=True,
+)
+```
+
+- 누를 수 있는 키는 `0-9`, `*`, `#` 이고 한 번에 20개까지입니다. 쉼표(`,`)는 0.5초 쉽니다. 그 밖의 글자는 누르지 않고 오류를 모델에게 돌려줍니다.
+- 번호를 누른 뒤에는 모델이 따로 말하지 않고 메뉴 안내를 기다립니다. 누른 번호는 기록(로그·span)에 남기지 않고 개수만 남깁니다.
+- 상대가 누른 키는 설정과 관계없이 모델에게 `(The caller pressed 1 on the keypad.)` 같은 사용자 메시지로 전달됩니다. OpenAI Realtime 과 조립형(pipeline)은 말하던 중이면 말을 멈춥니다. OpenAI Realtime 은 대화 항목, Gemini Live 는 `clientContent`, ElevenLabs 는 `user_message`, Deepgram 은 `InjectUserMessage` 로 보냅니다.
+- ElevenLabs 는 다른 도구처럼 에이전트에 `send_dtmf` client tool(인자 `digits`, 문자열)을 직접 추가해야 합니다.
+
 ### MCP 서버의 도구 쓰기
 
 MCP 서버(HTTP)가 가진 도구를 그대로 통화 중 도구로 쓸 수 있습니다. 프로그램을 시작할 때 한 번 불러옵니다.
@@ -202,13 +219,47 @@ MediaStreamServer(handler, port=8765).run()
 
 - 상대가 말을 시작하면 하던 말을 멈추고(끼어들기) 새로 들은 말에 답합니다.
 - `tools`, 끊기(`hangup`), `transfer_to` 는 위와 같습니다. 끊거나 넘길 때 할 말은 모델이 도구 인자로 넘기고, 그 말이 다 재생된 뒤 실행합니다.
-- `on_event(call, event)` 로 `transcript`(들은 말), `speech`(한 말), `tool_call`, `error` 를 받습니다. 모델·합성 요청이 실패해도 통화는 이어집니다.
+- `on_event(call, event)` 로 `transcript`(들은 말), `dtmf`(상대가 누른 키, `digit`), `speech`(한 말), `tool_call`, `error` 를 받습니다. 모델·합성 요청이 실패해도 통화는 이어집니다.
+- `dtmf=True` 와 상대가 누른 키는 위 "키패드 번호 누르기" 와 같습니다.
 - `openai_chat(base_url=...)`: Groq, DeepSeek, Together, Fireworks, Mistral, xAI, Ollama 처럼 `/chat/completions` 가 호환되는 곳.
 - Gemini 글 모델: `openai_chat(api_key=GEMINI_KEY, base_url="https://generativelanguage.googleapis.com/v1beta/openai", model="gemini-flash-lite-latest")`. 도구 호출에 붙는 Gemini 서명은 SDK 가 그대로 돌려줍니다.
 - 음성 합성: `openai_tts`, `elevenlabs_tts`, `deepgram_tts`(Deepgram Aura, `model` 로 목소리·언어), `google_tts`(Google Cloud, 기본 `ko-KR`, `voice="ko-KR-Chirp3-HD-..."`). `google_tts` 는 `api_key` 또는 `access_token`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다.
 - `anthropic_chat()`: Claude. 이 부품만 Anthropic 공식 패키지가 필요합니다: `pip install "katcloud[anthropic]"`. 키는 `api_key` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-opus-5-5`, `effort`(기본 `"low"`)로 답하기 전에 생각하는 정도를 정합니다.
 
 각 처리기는 그 회사 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었습니다. 모델 이름과 세부 설정은 인자(`model`, `session`, `setup`, `init`, `settings`)로 바꾸고, `on_event(call, event)` 로 모델이 보내는 이벤트(대화 내용, 도구 호출)를 받습니다. 여기에 없는 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.
+
+### 전화 없이 시험하기
+
+`FakePhone` 은 KAT Cloud 쪽 역할을 대신해 내 `MediaStreamServer` 에 로컬(127.0.0.1)로 접속합니다. 공개 주소, 터널, 실제 전화 없이 처리기를 단위 테스트할 수 있습니다.
+
+```python
+from katcloud.voice import FakePhone, MediaStreamServer
+
+async def test_menu():
+    async with MediaStreamServer(handle, host="127.0.0.1", port=0) as server:
+        async with FakePhone(server, from_number="01012345678") as phone:
+            await phone.send_file("hello.wav")        # 20 ms 씩 실제 통화 속도로
+            await phone.wait_for_audio(0.5)           # 처리기가 0.5초 이상 말할 때까지
+            await phone.press("1")
+            assert await phone.wait_closed() == 1000  # 처리기가 통화를 끝냄
+```
+
+- 접속하면 `connected`, `start` 를 보내고, 처리기가 보낸 메시지는 `phone.messages` 에 순서대로 쌓입니다. 재생한 소리는 `phone.audio`(G.711)·`phone.pcm16`, 누른 키는 `phone.dtmf` 입니다.
+- 소리 보내기: `send_audio(G.711 바이트)`, `send_pcm16(pcm, sample_rate)`, `send_file(경로)`(WAV 16비트 PCM 아무 주파수나 8 kHz G.711, 모노, 또는 G.711 원본), `silence(초)`. `realtime=False` 면 기다리지 않고 한 번에 보냅니다.
+- `press("12#")` 로 키를 누르고, `send_event("transfer.failed", {...})` 로 그 밖의 이벤트를 보냅니다. `hangup()` 은 `stop` 을 보내고 끊습니다(`async with` 를 벗어날 때 자동).
+- `mark` 는 바로 재생이 끝난 것으로 답합니다. 직접 답하려면 `FakePhone(server, auto_mark=False)` 로 만들고 `ack_mark(name)` 을 부릅니다.
+- `wait_for("media")` 는 처리기가 보낸 다음 메시지를 기다립니다(이전에 돌려준 것 다음부터). 조건 함수도 받습니다.
+- `codec="PCMA"`, `direction="outbound"`, `custom_parameters={...}` 로 통화 조건을 바꾸고, 서버에 `secret` 을 걸었다면 같은 값을 `secret=` 으로 주면 KAT Cloud 처럼 서명합니다.
+- 음성 모델을 쓰는 처리기는 모델 회사에 실제로 접속합니다. 모델 없이 시험하려면 모델 주소(`url`, `base_url`)를 가짜 서버로 바꿉니다(저장소의 `python/tests` 참고).
+
+### 예제
+
+`examples/python` 에 바로 돌려 볼 수 있는 짧은 예제가 있습니다. 키는 환경 변수에서만 읽습니다.
+
+- `echo_server.py`: 받은 소리를 돌려주는 기본형, 1 을 누르면 끊기
+- `test_echo.py`: 위 처리기를 `FakePhone` 으로 시험(`python -m unittest examples/python/test_echo.py`)
+- `realtime_agent.py`: OpenAI Realtime 상담원 + 주문 조회 도구 + 사람에게 넘기기
+- `pipeline_agent.py`: OpenAI 음성 인식·글 모델·음성 합성 조립, 키패드 번호 누르기
 
 ## 통화 기록과 추적
 

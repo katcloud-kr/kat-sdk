@@ -41,6 +41,7 @@ from .webhook import DEFAULT_TOLERANCE_SECONDS, SecretArg, verify_signature
 
 __all__ = [
     "Call",
+    "FakePhone",
     "McpError",
     "MediaStreamServer",
     "StreamEvent",
@@ -564,7 +565,7 @@ class MediaStreamServer:
 
 # ---------------------------------------------------------------- speech-to-speech bridge
 
-from ._voice_tools import MARK_PREFIX as _MARK_PREFIX, TRANSFER_FAILED, Toolbox  # noqa: E402
+from ._voice_tools import MARK_PREFIX as _MARK_PREFIX, TRANSFER_FAILED, Toolbox, key_pressed  # noqa: E402
 
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
 
@@ -592,6 +593,7 @@ def openai_realtime(
     hangup: bool = True,
     transfer_to: Optional[List[Any]] = None,
     tools: Optional[List[Any]] = None,
+    dtmf: bool = False,
 ) -> Handler:
     """A call handler that connects the caller to an OpenAI Realtime model.
 
@@ -612,6 +614,10 @@ def openai_realtime(
     ``tools``: your own functions the model may call. The name, the docstring
     and the type hints become the tool definition; the return value is given
     back to the model. A parameter named ``call`` receives the :class:`Call`.
+    ``dtmf``: let the model press keypad keys with a ``send_dtmf`` tool, for
+    example to get through a phone menu on an outbound call (off by default).
+    Keys the caller presses are always passed to the model as a short user
+    message, for example ``(The caller pressed 1 on the keypad.)``.
     """
 
     async def handler(call: Call) -> None:
@@ -630,11 +636,12 @@ def openai_realtime(
             config["audio"]["output"]["voice"] = voice
         if session:
             _merge(config, session)
-        toolbox = Toolbox(call, tools, hangup, transfer_to)
+        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
         if toolbox.specs:
             config["tools"] = list(config.get("tools") or []) + [dict(spec, type="function") for spec in toolbox.specs]
         idle = asyncio.Event()  # no response in progress, so a new one may be requested
         idle.set()
+        reply_queued = {"v": False}
 
         async def send(message: Dict[str, Any]) -> None:
             await model_ws.send(json.dumps(message, separators=(",", ":")))
@@ -652,9 +659,27 @@ def openai_realtime(
                     "item": {"type": "function_call_output", "call_id": item.get("call_id"), "output": output},
                 }
             )
-            if follow_up:  # let the model speak about the result
+            if follow_up and toolbox.wants_reply(item["name"], output):  # let the model speak about the result
                 await idle.wait()
                 await send({"type": "response.create"})
+
+        async def reply_soon() -> None:
+            try:
+                await idle.wait()
+                await send({"type": "response.create"})
+            finally:
+                reply_queued["v"] = False
+
+        async def key(digit: str) -> None:
+            item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": key_pressed(digit)}]}
+            await send({"type": "conversation.item.create", "item": item})
+            if reply_queued["v"]:
+                return  # one answer for keys pressed in a row
+            reply_queued["v"] = True
+            if not idle.is_set():  # a key press cuts the model off, like speech does
+                await send({"type": "response.cancel"})
+                await call.clear()
+            toolbox.spawn(reply_soon())
 
         async def phone_to_model() -> None:
             async for event in call:
@@ -667,6 +692,8 @@ def openai_realtime(
                     return
                 if result == "transfer_failed":
                     await say(TRANSFER_FAILED)
+                elif result == "dtmf":
+                    await key(event.digit or "")
 
         async def model_to_phone() -> None:
             while True:
@@ -730,6 +757,7 @@ from ._voice_models import deepgram_agent, elevenlabs_agent, gemini_live  # noqa
 from ._voice_tools import tool  # noqa: E402,F401
 from ._voice_mcp import McpError, mcp_tools  # noqa: E402,F401
 from ._voice_anthropic import anthropic_chat  # noqa: E402,F401
+from ._voice_testing import FakePhone  # noqa: E402,F401
 from ._voice_pipeline import (  # noqa: E402,F401
     VoiceServiceError,
     deepgram_stt,

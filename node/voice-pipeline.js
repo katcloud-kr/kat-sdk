@@ -12,6 +12,7 @@ import {
   resamplePcm16,
   _Toolbox as Toolbox,
   _TRANSFER_FAILED as TRANSFER_FAILED,
+  _keyPressed as keyPressed,
 } from './voice.js';
 
 /** A speech or model service answered with an error. */
@@ -393,11 +394,13 @@ export function _dropUnansweredToolCalls(history) {
  * Call handler assembled from speech-to-text, a text model and text-to-speech.
  *
  * `greeting` is spoken word for word. The caller can interrupt: speech stops and the model answers what was
- * said. `tools`, `hangup` and `transferTo` work as in `openaiRealtime`. `onEvent(call, event)` receives
- * `{ type: 'transcript' | 'speech' | 'tool_call' | 'error', ... }`.
+ * said. `tools`, `hangup` and `transferTo` work as in `openaiRealtime`. `dtmf: true` adds a `send_dtmf`
+ * tool that presses keypad keys. Keys the caller presses stop the current answer and reach the model as a
+ * user message (`(The caller pressed 1 on the keypad.)`). `onEvent(call, event)` receives
+ * `{ type: 'transcript' | 'dtmf' | 'speech' | 'tool_call' | 'error', ... }`.
  * @param {{ stt: object, llm: object, tts: object, instructions: string, greeting?: string, tools?: object[],
  *   hangup?: boolean, transferTo?: Array<string | { number: string, timeoutSec?: number }>,
- *   onEvent?: (call: any, event: any) => any, maxToolRounds?: number }} opts
+ *   onEvent?: (call: any, event: any) => any, maxToolRounds?: number, dtmf?: boolean }} opts
  */
 export function pipeline(opts) {
   const { stt, llm, tts, instructions, greeting, onEvent, maxToolRounds = 5 } = opts;
@@ -481,6 +484,7 @@ export function pipeline(opts) {
           const spoke = Boolean(said.trim());
           said = '';
           if (!toolCalls.length) break;
+          let quiet = true;
           for (const tc of toolCalls) {
             await notify({ type: 'tool_call', name: tc.name, arguments: tc.arguments });
             if (toolbox.isAction(tc.name) && !spoke) {
@@ -492,9 +496,11 @@ export function pipeline(opts) {
             }
             const output = await toolbox.run(tc.name, tc.arguments);
             history.push({ role: 'tool', tool_call_id: tc.id, content: output });
+            quiet = quiet && !toolbox.wantsReply(tc.name, output);
             if (signal.aborted) break;
           }
           if (signal.aborted || toolbox.pending) break; // hanging up or transferring: nothing more to say
+          if (quiet) break; // keys pressed: the phone menu speaks next
         }
         if (!signal.aborted) toolbox.turnDone();
       } catch (error) {
@@ -531,7 +537,11 @@ export function pipeline(opts) {
     };
     const start = (fn) => {
       const abort = new AbortController();
-      current = { abort, done: fn(abort.signal).catch(() => {}) };
+      const entry = { abort, finished: false };
+      entry.done = fn(abort.signal)
+        .catch(() => {})
+        .finally(() => (entry.finished = true));
+      current = entry;
     };
 
     const phoneToStt = async () => {
@@ -545,6 +555,14 @@ export function pipeline(opts) {
         if (result === 'transfer_failed') {
           await interrupt();
           history.push({ role: 'user', content: TRANSFER_FAILED });
+          start(respond);
+        } else if (result === 'dtmf' && toolbox.pending === null) {
+          await notify({ type: 'dtmf', digit: event.digit });
+          if (current && !current.finished) {
+            await interrupt(); // a key press cuts the answer off, like speech does
+            call.clear();
+          }
+          history.push({ role: 'user', content: keyPressed(event.digit) });
           start(respond);
         }
       }

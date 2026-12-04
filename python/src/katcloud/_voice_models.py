@@ -10,7 +10,7 @@ import urllib.request
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from . import _ws
-from ._voice_tools import TRANSFER_FAILED, Toolbox
+from ._voice_tools import TRANSFER_FAILED, Toolbox, key_pressed
 
 GEMINI_LIVE_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -95,6 +95,7 @@ def gemini_live(
     hangup: bool = True,
     transfer_to: Optional[List[Any]] = None,
     tools: Optional[List[Any]] = None,
+    dtmf: bool = False,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler that connects the caller to a Google Gemini Live model.
 
@@ -102,9 +103,10 @@ def gemini_live(
     speech is converted back to the call's codec. ``setup`` is merged into the
     ``setup`` message (tools, transcription, voice activity settings).
 
-    ``tools``, ``hangup`` and ``transfer_to`` work as in
+    ``tools``, ``hangup``, ``transfer_to`` and ``dtmf`` work as in
     :func:`katcloud.voice.openai_realtime`: your own functions the model may
-    call, a ``hang_up`` tool (on by default) and a ``transfer_call`` tool.
+    call, a ``hang_up`` tool (on by default), a ``transfer_call`` tool and a
+    ``send_dtmf`` tool. Keys the caller presses reach the model as text.
     """
 
     async def handler(call: Any) -> None:
@@ -118,7 +120,7 @@ def gemini_live(
             config["generationConfig"]["speechConfig"] = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}
         if setup:
             _merge(config, setup)
-        toolbox = Toolbox(call, tools, hangup, transfer_to)
+        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
         if toolbox.specs:
             declarations = []
             for spec in toolbox.specs:
@@ -144,6 +146,8 @@ def gemini_live(
                         return
                     if result == "transfer_failed":
                         await say(TRANSFER_FAILED)
+                    elif result == "dtmf":
+                        await say(key_pressed(event.digit))
                 elif event.payload:
                     pcm = _g711_to_pcm(call, event.audio)
                     await model_ws.send(
@@ -236,6 +240,7 @@ def elevenlabs_agent(
     hangup: bool = True,
     transfer_to: Optional[List[Any]] = None,
     tools: Optional[List[Any]] = None,
+    dtmf: bool = False,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler that connects the caller to an ElevenLabs agent.
 
@@ -253,6 +258,9 @@ def elevenlabs_agent(
     ``transfer_call`` (with ``transfer_to``) are handled the same way when the
     agent has client tools with those names. When the agent ends the
     conversation itself, the call is hung up after its last words have played.
+    ``dtmf=True`` runs a client tool named ``send_dtmf`` (argument ``digits``)
+    that presses keypad keys; add that client tool to the agent. Keys the
+    caller presses are sent to the agent as a user message.
     """
 
     async def handler(call: Any) -> None:
@@ -276,7 +284,7 @@ def elevenlabs_agent(
             _merge(first, init)
         formats = {"in": "pcm_16000", "out": "pcm_16000"}
         ready = asyncio.Event()
-        toolbox = Toolbox(call, tools, hangup, transfer_to, quiet_seconds=1.5)
+        toolbox = Toolbox(call, tools, hangup, transfer_to, quiet_seconds=1.5, dtmf=dtmf)
         agent_left = {"v": False}
 
         async def answer(tc: Dict[str, Any]) -> None:
@@ -314,6 +322,8 @@ def elevenlabs_agent(
                         return
                     if result == "transfer_failed":
                         await model_ws.send(_dumps({"type": "user_message", "text": TRANSFER_FAILED}))
+                    elif result == "dtmf" and ready.is_set() and not agent_left["v"]:
+                        await model_ws.send(_dumps({"type": "user_message", "text": key_pressed(event.digit)}))
 
         async def model_to_phone() -> None:
             while True:
@@ -386,6 +396,7 @@ def deepgram_agent(
     hangup: bool = True,
     transfer_to: Optional[List[Any]] = None,
     tools: Optional[List[Any]] = None,
+    dtmf: bool = False,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler that connects the caller to a Deepgram Voice Agent.
 
@@ -394,9 +405,10 @@ def deepgram_agent(
     example ``think={"type": "open_ai", "model": "gpt-4o-mini"}``; ``settings``
     is merged into the whole message.
 
-    ``tools``, ``hangup`` and ``transfer_to`` work as in
+    ``tools``, ``hangup``, ``transfer_to`` and ``dtmf`` work as in
     :func:`katcloud.voice.openai_realtime`: your own functions the model may
-    call, a ``hang_up`` tool (on by default) and a ``transfer_call`` tool.
+    call, a ``hang_up`` tool (on by default), a ``transfer_call`` tool and a
+    ``send_dtmf`` tool. Keys the caller presses reach the agent as text.
     """
 
     async def handler(call: Any) -> None:
@@ -416,7 +428,7 @@ def deepgram_agent(
         }
         if greeting:
             config["agent"]["greeting"] = greeting
-        toolbox = Toolbox(call, tools, hangup, transfer_to)
+        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
         if toolbox.specs:
             config["agent"]["think"]["functions"] = toolbox.specs
         if settings:
@@ -439,6 +451,8 @@ def deepgram_agent(
                     return
                 if result == "transfer_failed":
                     await model_ws.send(_dumps({"type": "InjectUserMessage", "content": TRANSFER_FAILED}))
+                elif result == "dtmf" and ready.is_set():
+                    await model_ws.send(_dumps({"type": "InjectUserMessage", "content": key_pressed(event.digit)}))
 
         async def model_to_phone() -> None:
             while True:

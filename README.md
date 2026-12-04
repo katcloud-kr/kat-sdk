@@ -11,7 +11,7 @@
 | `python/` | `katcloud` 패키지 — 표준 라이브러리만 사용, Python 3.8+ |
 | `node/` | `@katcloud/sdk` — ESM, 의존성 없음, Node 18+ (내장 `fetch`) |
 | `cli/` | `@katcloud/cli` — `kat` 명령, `@katcloud/sdk` 만 사용 |
-| `examples/` | 웹훅 수신(서명 검증), AI 발신, 문자 발송, MCP 연결 |
+| `examples/` | 웹훅 수신(서명 검증), AI 발신, 문자 발송, MCP 연결, 음성 에이전트(에코, OpenAI Realtime, 조립형), FakePhone 시험 |
 
 ## 설치
 
@@ -104,7 +104,11 @@ AI 발신 접수 본문은 [API 문서](https://katcloud.kr/docs/api)의 필드 
 ```bash
 cd python && python -m unittest discover -s tests
 cd node && npm test
+python -m unittest examples/python/test_echo.py
+node --test examples/node/echo.test.mjs
 ```
+
+모든 시험은 로컬(127.0.0.1)에서 가짜 서버로 돌고, API 키나 전화가 필요 없습니다.
 
 ## 라이선스
 
