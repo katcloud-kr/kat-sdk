@@ -6,7 +6,7 @@
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.2.1';
 export const DEFAULT_BASE_URL = 'https://api.katcloud.kr';
 export const TIMESTAMP_HEADER = 'X-Webhook-Timestamp';
 export const SIGNATURE_HEADER = 'X-Webhook-Signature';
@@ -413,8 +413,10 @@ export class KatClient {
   }
 
   /** `POST /group/{groupId}/numbers` — add a number to the group (paid). */
-  addNumber(groupId, body = {}) {
-    return this.request('POST', `/group/${seg(groupId)}/numbers`, { body });
+  addNumber(groupId, body = {}, opts = {}) {
+    // The server requires Idempotency-Key; reuse the same key on retry to get the same number back.
+    const headers = { 'Idempotency-Key': opts.idempotencyKey ?? randomUUID() };
+    return this.request('POST', `/group/${seg(groupId)}/numbers`, { body, headers });
   }
 
   /** `DELETE /group/{groupId}/numbers/{number}` — give a number back. Cannot be undone. */
@@ -569,8 +571,10 @@ export class KatClient {
   // ------------------------------------------------------------ media stream
 
   /** `POST /group/{groupId}/media-stream/calls` — outbound call whose audio goes to your WebSocket. */
-  createMediaStreamCall(groupId, body) {
-    return this.request('POST', `/group/${seg(groupId)}/media-stream/calls`, { body });
+  createMediaStreamCall(groupId, body, opts = {}) {
+    // The server requires Idempotency-Key; reuse the same key on retry so the call is not placed twice.
+    const headers = { 'Idempotency-Key': opts.idempotencyKey ?? randomUUID() };
+    return this.request('POST', `/group/${seg(groupId)}/media-stream/calls`, { body, headers });
   }
 
   /** `GET /group/{groupId}/media-stream/calls/{callId}` */
@@ -697,8 +701,8 @@ export class KatClient {
   }
 
   /** `GET /chat-room` */
-  listChatRooms(query = {}) {
-    return this.request('GET', '/chat-room', { query });
+  listChatRooms(groupId, query = {}) {
+    return this.request('GET', '/chat-room', { query: { groupId, ...query } });
   }
 
   /** `GET /chat-room/{chatRoomId}` */

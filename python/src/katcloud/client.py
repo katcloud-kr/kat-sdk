@@ -498,9 +498,21 @@ class Client:
         """``GET /group/{groupId}/numbers/quote``: price of one more number."""
         return self.request("GET", f"/group/{self._seg(group_id)}/numbers/quote", query=query)
 
-    def add_number(self, group_id: int, body: Optional[Mapping[str, Any]] = None) -> Any:
-        """``POST /group/{groupId}/numbers``: add a number to the group (paid)."""
-        return self.request("POST", f"/group/{self._seg(group_id)}/numbers", body=dict(body or {}))
+    def add_number(
+        self, group_id: int, body: Optional[Mapping[str, Any]] = None, idempotency_key: Optional[str] = None
+    ) -> Any:
+        """``POST /group/{groupId}/numbers`` with ``Idempotency-Key``: add a number to the group (paid).
+
+        The server requires the header; a random key is used when none is given.
+        Reuse the same ``idempotency_key`` on retry to get the same number back.
+        Send ``{"confirmMonthlyFee": True}`` after checking ``get_number_quote``.
+        """
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/numbers",
+            body=dict(body or {}),
+            headers={"Idempotency-Key": idempotency_key or str(uuid.uuid4())},
+        )
 
     def release_number(self, group_id: int, number: str) -> None:
         """``DELETE /group/{groupId}/numbers/{number}``: give a number back. Cannot be undone."""
@@ -663,9 +675,20 @@ class Client:
 
     # ------------------------------------------------------------ media stream
 
-    def create_media_stream_call(self, group_id: int, body: Mapping[str, Any]) -> Any:
-        """``POST /group/{groupId}/media-stream/calls``: outbound call whose audio goes to your WebSocket."""
-        return self.request("POST", f"/group/{self._seg(group_id)}/media-stream/calls", body=dict(body))
+    def create_media_stream_call(
+        self, group_id: int, body: Mapping[str, Any], idempotency_key: Optional[str] = None
+    ) -> Any:
+        """``POST /group/{groupId}/media-stream/calls`` with ``Idempotency-Key``.
+
+        Outbound call whose audio goes to your WebSocket. A random key is used
+        when none is given; reuse the same key on retry so the call is not placed twice.
+        """
+        return self.request(
+            "POST",
+            f"/group/{self._seg(group_id)}/media-stream/calls",
+            body=dict(body),
+            headers={"Idempotency-Key": idempotency_key or str(uuid.uuid4())},
+        )
 
     def get_media_stream_call(self, group_id: int, call_id: str) -> Any:
         """``GET /group/{groupId}/media-stream/calls/{callId}``."""
@@ -785,9 +808,9 @@ class Client:
         """``POST /chat``."""
         return self.request("POST", "/chat", body=dict(body))
 
-    def list_chat_rooms(self, **query: Any) -> Any:
-        """``GET /chat-room``."""
-        return self.request("GET", "/chat-room", query=query)
+    def list_chat_rooms(self, group_id: int, **query: Any) -> Any:
+        """``GET /chat-room``: chat rooms of one group (``groupId`` is required by the server)."""
+        return self.request("GET", "/chat-room", query={"groupId": group_id, **query})
 
     def get_chat_room(self, chat_room_id: Union[int, str], **query: Any) -> Any:
         """``GET /chat-room/{chatRoomId}``."""

@@ -1,6 +1,6 @@
 """KAT Cloud (한국에이아이통신) Python SDK. Docs: https://katcloud.kr/docs/api"""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from .client import DEFAULT_BASE_URL, Client, urllib_transport  # noqa: E402
 from .errors import KatError, WebhookSignatureError  # noqa: E402

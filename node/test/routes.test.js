@@ -94,7 +94,7 @@ const ROUTES = [
   ['listKakaoMessages', [], 'q', 'GET', '/message/kakao/messages'],
   ['listChats', [], 'q', 'GET', '/chat'],
   ['sendChat', [], 'b', 'POST', '/chat'],
-  ['listChatRooms', [], 'q', 'GET', '/chat-room'],
+  ['listChatRooms', [7], 'q', 'GET', '/chat-room'],
   ['getChatRoom', [9], 'q', 'GET', '/chat-room/9'],
   ['createChatRoom', [], 'b', 'POST', '/chat-room'],
   ['deleteChatRoom', [9], '', 'DELETE', '/chat-room/9'],
@@ -114,7 +114,9 @@ test('every 0.2.0 route', async () => {
     assert.equal(call.method, http, name);
     assert.equal(call.url.split('?')[0], 'https://api.test' + path, name);
     if (kind === 'b' || kind === 'ob') assert.equal(call.body, '{"a":1}', name);
-    if (kind === 'q') assert.equal(call.url.split('?')[1], 'page=2', name);
+    if (kind === 'q') assert.ok(call.url.split('?')[1].split('&').includes('page=2'), name);
+    if (name === 'addNumber' || name === 'createMediaStreamCall') assert.ok(call.headers['Idempotency-Key'], name);
+    if (name === 'listChatRooms') assert.ok(call.url.includes('groupId=7'), name);
     if (http === 'DELETE') assert.equal(out, undefined, name);
     else assert.deepEqual(out, { ok: true }, name);
   }

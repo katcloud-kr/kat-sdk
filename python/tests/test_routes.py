@@ -79,7 +79,7 @@ ROUTES = [
     ('list_kakao_messages', [], False, True, 'GET', '/message/kakao/messages'),
     ('list_chats', [], False, True, 'GET', '/chat'),
     ('send_chat', [], True, False, 'POST', '/chat'),
-    ('list_chat_rooms', [], False, True, 'GET', '/chat-room'),
+    ('list_chat_rooms', [7], False, True, 'GET', '/chat-room'),
     ('get_chat_room', [9], False, True, 'GET', '/chat-room/9'),
     ('create_chat_room', [], True, False, 'POST', '/chat-room'),
     ('delete_chat_room', [9], False, False, 'DELETE', '/chat-room/9'),
@@ -107,7 +107,11 @@ class RouteTests(unittest.TestCase):
                 if has_body:
                     self.assertEqual(t.last_json(), {"a": 1})
                 if has_query:
-                    self.assertEqual(t.last_query(), {"page": "2"})
+                    self.assertEqual(t.last_query().get("page"), "2")
+                if name in ("add_number", "create_media_stream_call"):
+                    self.assertTrue(t.last["headers"]["Idempotency-Key"])
+                if name == "list_chat_rooms":
+                    self.assertEqual(t.last_query()["groupId"], "7")
                 if http == "DELETE":
                     self.assertIsNone(out)
                 else:
