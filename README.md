@@ -1,0 +1,112 @@
+# KAT Cloud 개발자 도구
+
+한국에이아이통신(주) KAT Cloud API 용 Python SDK, Node SDK, `kat` CLI, 예제 모음입니다.
+
+> Python SDK 는 PyPI 에 있습니다(`pip install katcloud`). Node SDK 와 CLI 는 npm 게시 전이라, 지금은 이 저장소를 받아 로컬 경로로 씁니다.
+
+- API 문서: https://katcloud.kr/docs/api
+- Base URL: `https://studio-gateway.zerocall.kr`
+- 인증: 모든 요청에 `x-api-key: <API 키>` 헤더 (콘솔에서 발급)
+
+| 폴더 | 내용 |
+|------|------|
+| `python/` | `katcloud` 패키지 — 표준 라이브러리만 사용, Python 3.8+ |
+| `node/` | `@katcloud/sdk` — ESM, 의존성 없음, Node 18+ (내장 `fetch`) |
+| `cli/` | `kat` 명령 — 의존성 없음, `node/` 를 그대로 가져다 씀 |
+| `examples/` | 웹훅 수신(서명 검증), AI 발신, 문자 발송, MCP 연결 |
+
+## 설치
+
+```bash
+pip install katcloud
+npm install @katcloud/sdk        # npm 게시 후
+npm install -g @katcloud/cli     # npm 게시 후
+```
+
+지금 로컬에서 쓰려면:
+
+```bash
+pip install -e ./python          # 또는 PYTHONPATH=python/src
+node cli/bin/kat.js --help
+```
+
+## Python
+
+```python
+from katcloud import Client, KatError
+
+kat = Client(api_key="zpa.123.…")          # 또는 환경 변수 KATCLOUD_API_KEY
+groups = kat.list_groups()
+chat_id = kat.send_message("01098765432", "예약이 확정되었습니다.", from_number="07012345678")
+page = kat.list_call_history(group_id=groups[0]["id"], limit=20)
+
+try:
+    kat.list_agents(1)
+except KatError as e:
+    print(e.status, e.code, e.message)     # 403 AG002 ...
+```
+
+## Node
+
+```js
+import { KatClient, KatError } from '@katcloud/sdk';
+
+const kat = new KatClient({ apiKey: process.env.KATCLOUD_API_KEY });
+const groups = await kat.listGroups();
+await kat.sendMessage({ from: '07012345678', to: '01098765432', content: '예약이 확정되었습니다.' });
+const page = await kat.listCallHistory({ groupId: groups[0].id, limit: 20 });
+```
+
+## CLI
+
+```bash
+kat login                                   # API 키를 ~/.katcloud/config.json 에 저장
+kat numbers list
+kat sms send --from 07012345678 --to 01098765432 --text "안녕하세요"
+kat calls list --group 1 --limit 5
+kat call ai --group 1 --data-file outbound-request.json
+kat webhook verify --secret whsec_… --timestamp 1793512800 --signature v1=… --body-file body.json
+```
+
+## 웹훅 서명 검증
+
+`X-Webhook-Signature` = `v1=` + HMAC-SHA256(비밀값, `"<X-Webhook-Timestamp>.<본문 원문>"`) 16진수.
+본문은 **파싱 전 원문 바이트**로 검증하고, 5분 넘게 차이 나는 timestamp 는 거절합니다. 비밀값은 `GET /webhook/secret`.
+
+```python
+from katcloud import construct_event
+event = construct_event(raw_body, headers, secret)      # 실패 시 WebhookSignatureError
+```
+
+```js
+import { constructWebhookEvent } from '@katcloud/sdk';
+const event = constructWebhookEvent(rawBody, req.headers, secret);
+```
+
+재발급(`rotate`) 중에는 `secret` 에 `[새 값, 이전 값]` 배열을 넘기면 둘 중 하나로 통과합니다.
+
+## 지원 범위
+
+| 영역 | 엔드포인트 |
+|------|-----------|
+| 인증 | `GET /auth-check` |
+| 그룹·번호 | `GET/POST /group`, `DELETE /group/{id}`, `GET /phone-number-pool/available`, `GET /group/{id}/channel` |
+| 문자 | `POST /message/send`, `GET /message/send-result/{chatId}`, `POST /message/media/upload` |
+| 통화 기록 | `GET /call-history`, `GET /call-history/{id}` |
+| AI 상담원 | `GET /group/{id}/agent`, `GET /group/{id}/agent/{agentId}` |
+| AI 발신 | `POST/GET /group/{id}/ai-outbound/calls`, `GET …/calls/{requestId}`, `POST …/{requestId}/termination` |
+| 웹훅 | `GET/POST /webhook`, `PATCH/DELETE /webhook/{id}`, `POST /webhook/{id}/test`, `GET /webhook/secret`, `POST /webhook/secret/rotate` |
+
+나머지(채팅방·채팅, 상담원 매뉴얼·도구 등)는 `client.request(method, path, ...)` 로 직접 부를 수 있습니다.
+AI 발신 접수 본문은 공개 문서에 필드가 아직 없어 dict/객체를 그대로 넘깁니다.
+
+## 테스트
+
+```bash
+cd python && python -m unittest discover -s tests
+cd node && node --test test/
+```
+
+## 라이선스
+
+MIT

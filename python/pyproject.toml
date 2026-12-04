@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "katcloud"
+version = "0.1.0"
+description = "KAT Cloud API Python SDK"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.8"
+dependencies = []
+authors = [{ name = "한국에이아이통신(주)" }]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://katcloud.kr"
+Documentation = "https://katcloud.kr/docs/api"
+Repository = "https://github.com/katcloud-kr/kat-sdk"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+katcloud = ["py.typed"]

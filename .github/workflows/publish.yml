@@ -1,0 +1,43 @@
+# 공개 배포. GitHub 에서 Release 를 "v*" 태그로 만들면 npm(@katcloud/sdk, @katcloud/cli)과 PyPI(katcloud)에 올린다.
+# 저장소를 공개로 바꾸고, 아래 비밀값을 넣은 뒤에만 동작한다(PUBLISHING.md 참고).
+name: publish
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: cd python && python -m unittest discover -s tests
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - run: cd node && node --test test/sdk.test.js
+  # npm 조직(katcloud)과 NPM_TOKEN 이 준비되면 저장소 변수 PUBLISH_NPM=true 로 켠다. 그 전에는 PyPI 만 올린다.
+  npm:
+    needs: test
+    if: vars.PUBLISH_NPM == 'true'
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "20", registry-url: "https://registry.npmjs.org" }
+      - run: cd node && npm publish --access public --provenance
+        env: { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}" }
+      - run: cd cli && npm publish --access public --provenance
+        env: { NODE_AUTH_TOKEN: "${{ secrets.NPM_TOKEN }}" }
+  pypi:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions: { contents: read, id-token: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install build && cd python && python -m build
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with: { packages-dir: python/dist }

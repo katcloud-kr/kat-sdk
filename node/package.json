@@ -1,0 +1,26 @@
+{
+  "name": "@katcloud/sdk",
+  "version": "0.1.0",
+  "description": "KAT Cloud API SDK for Node.js (zero dependencies). Not yet published.",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": ["index.js", "index.d.ts"],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "keywords": ["katcloud", "telephony", "sms", "ai-call", "webhook"],
+  "homepage": "https://katcloud.kr/docs/api",
+  "license": "MIT",
+  "author": "한국에이아이통신(주)"
+}

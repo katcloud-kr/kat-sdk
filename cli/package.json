@@ -1,0 +1,17 @@
+{
+  "name": "@katcloud/cli",
+  "version": "0.1.0",
+  "description": "kat — KAT Cloud command line (zero dependencies). Not yet published.",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "kat": "./bin/kat.js"
+  },
+  "files": ["bin"],
+  "engines": {
+    "node": ">=18.17"
+  },
+  "homepage": "https://katcloud.kr/docs/api",
+  "license": "MIT",
+  "author": "한국에이아이통신(주)"
+}
