@@ -221,7 +221,7 @@ export declare class KatClient {
   setCallAnnouncement(groupId: number, body: Record<string, any>): Promise<any>;
   deleteCallAnnouncementAudio(groupId: number): Promise<void>;
   getNumberQuote(groupId: number, query?: Record<string, any>): Promise<any>;
-  addNumber(groupId: number, body?: Record<string, any>): Promise<any>;
+  addNumber(groupId: number, body?: Record<string, any>, opts?: { idempotencyKey?: string }): Promise<any>;
   releaseNumber(groupId: number, number: string): Promise<void>;
   getNumberRouting(groupId: number, number: string): Promise<any>;
   setNumberRouting(groupId: number, number: string, body: Record<string, any>): Promise<any>;
@@ -251,7 +251,7 @@ export declare class KatClient {
   setCallRecordPrivacy(groupId: number, body: Record<string, any>): Promise<any>;
   getMessageRetention(groupId: number): Promise<any>;
   setMessageRetention(groupId: number, body: Record<string, any>): Promise<any>;
-  createMediaStreamCall(groupId: number, body: Record<string, any>): Promise<any>;
+  createMediaStreamCall(groupId: number, body: Record<string, any>, opts?: { idempotencyKey?: string }): Promise<any>;
   getMediaStreamCall(groupId: number, callId: string): Promise<any>;
   terminateMediaStreamCall(groupId: number, callId: string): Promise<any>;
   transferMediaStreamCall(groupId: number, callId: string, body: Record<string, any>): Promise<any>;
@@ -275,7 +275,7 @@ export declare class KatClient {
   listKakaoMessages(query?: Record<string, any>): Promise<any>;
   listChats(query?: Record<string, any>): Promise<any>;
   sendChat(body: Record<string, any>): Promise<any>;
-  listChatRooms(query?: Record<string, any>): Promise<any>;
+  listChatRooms(groupId: number, query?: Record<string, any>): Promise<any>;
   getChatRoom(chatRoomId: number | string, query?: Record<string, any>): Promise<any>;
   createChatRoom(body: Record<string, any>): Promise<any>;
   deleteChatRoom(chatRoomId: number | string): Promise<void>;
