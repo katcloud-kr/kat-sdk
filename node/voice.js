@@ -1174,3 +1174,4 @@ export {
   openaiTts,
   pipeline,
 } from './voice-pipeline.js';
+export { McpError, mcpTools } from './voice-mcp.js';

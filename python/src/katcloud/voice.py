@@ -40,6 +40,7 @@ from .webhook import DEFAULT_TOLERANCE_SECONDS, SecretArg, verify_signature
 
 __all__ = [
     "Call",
+    "McpError",
     "MediaStreamServer",
     "StreamEvent",
     "alaw_to_pcm16",
@@ -49,6 +50,7 @@ __all__ = [
     "elevenlabs_agent",
     "elevenlabs_tts",
     "gemini_live",
+    "mcp_tools",
     "openai_chat",
     "openai_realtime",
     "openai_stt",
@@ -716,6 +718,7 @@ def openai_realtime(
 
 from ._voice_models import deepgram_agent, elevenlabs_agent, gemini_live  # noqa: E402
 from ._voice_tools import tool  # noqa: E402,F401
+from ._voice_mcp import McpError, mcp_tools  # noqa: E402,F401
 from ._voice_pipeline import (  # noqa: E402,F401
     VoiceServiceError,
     deepgram_stt,

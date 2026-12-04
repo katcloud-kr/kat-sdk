@@ -165,6 +165,23 @@ handler = openai_realtime(
 - `transfer_to`: 받는 전화에서 모델이 사람에게 통화를 넘깁니다. 아무도 받지 않으면 모델에게 돌아옵니다.
 - ElevenLabs 는 도구 정의를 ElevenLabs 화면의 에이전트(client tool)에 두고, 여기서는 같은 이름의 함수가 실행만 합니다. 에이전트가 대화를 스스로 끝내면 마지막 말이 재생된 뒤 끊습니다.
 
+### MCP 서버의 도구 쓰기
+
+MCP 서버(HTTP)가 가진 도구를 그대로 통화 중 도구로 쓸 수 있습니다. 프로그램을 시작할 때 한 번 불러옵니다.
+
+```python
+from katcloud.voice import mcp_tools
+
+tools = await mcp_tools(
+    "https://api.katcloud.kr/mcp",
+    headers={"Authorization": "Bearer " + KAT_KEY},
+    only=["send_message", "list_agents"],   # 통화에 필요한 것만
+)
+handler = openai_realtime(api_key=KEY, instructions="...", tools=tools + [check_order])
+```
+
+음성 모델은 도구가 적을수록 잘 고르므로 `only` 로 몇 개만 추리는 것을 권합니다.
+
 ### 음성 인식 + 글 모델 + 음성 합성으로 조립하기
 
 음성 모델 하나에 맡기는 대신 세 부분을 골라 조립할 수 있습니다. 모델이 쓴 글이 그대로 읽히므로 인사말이나 고지 문구를 글자 그대로 말하게 할 수 있고, 글 모델은 OpenAI 호환 주소를 가진 곳이면 어디든 쓸 수 있습니다.
