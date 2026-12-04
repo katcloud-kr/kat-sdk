@@ -61,3 +61,10 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 
 - 네 모델 연결 모두에 `tools`(내 함수), 끊기(`hang_up`), 넘기기(`transfer_call`). Python 은 함수 서명에서 도구 정의를 만든다(`katcloud/_voice_tools.py`), Node 는 `{ name, description, parameters, handler }`.
 - 실제 모델 + 가짜 전화 시험(12/4): OpenAI·Gemini 에서 내 함수 호출 → 결과로 답변 → 끊기까지 확인. Deepgram·ElevenLabs 의 도구 메시지 형식은 문서 기준이고 실제 키로는 시험하지 않았다.
+
+## 0.7.0 (2026-12-05) 메모
+
+- `pipeline`: 음성 인식 + 글 모델 + 음성 합성 조립. 부품은 `openai_stt`·`deepgram_stt`, `openai_chat`(OpenAI 호환 주소면 어디든), `openai_tts`·`elevenlabs_tts`. Python `katcloud/_voice_pipeline.py`(의존성 없이 HTTP 스트리밍 직접 구현), Node `node/voice-pipeline.js`(fetch).
+- 끊기·넘기기는 글 모델이 말과 도구 호출을 한 답에 같이 내지 않는 경우가 많아, 마지막 말을 도구 인자 `message` 로 받아 SDK 가 말한 뒤 실행한다.
+- 시험: 실제 OpenAI 세 부품 + 가짜 전화로 Python 에서 인식 → 도구 → 답변 → 끊기 확인(12/5). Node 와 Deepgram·ElevenLabs 부품은 가짜 서버 단위 테스트만.
+- Anthropic 글 모델 부품은 아직 없다(공식 SDK 를 선택 의존성으로 쓰는 방식으로 추가 예정).

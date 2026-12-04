@@ -43,11 +43,18 @@ __all__ = [
     "MediaStreamServer",
     "StreamEvent",
     "alaw_to_pcm16",
+    "VoiceServiceError",
     "deepgram_agent",
+    "deepgram_stt",
     "elevenlabs_agent",
+    "elevenlabs_tts",
     "gemini_live",
+    "openai_chat",
     "openai_realtime",
+    "openai_stt",
+    "openai_tts",
     "pcm16_to_alaw",
+    "pipeline",
     "pcm16_to_ulaw",
     "resample_pcm16",
     "tool",
@@ -709,3 +716,12 @@ def openai_realtime(
 
 from ._voice_models import deepgram_agent, elevenlabs_agent, gemini_live  # noqa: E402
 from ._voice_tools import tool  # noqa: E402,F401
+from ._voice_pipeline import (  # noqa: E402,F401
+    VoiceServiceError,
+    deepgram_stt,
+    elevenlabs_tts,
+    openai_chat,
+    openai_stt,
+    openai_tts,
+    pipeline,
+)
