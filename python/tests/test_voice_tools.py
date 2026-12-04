@@ -238,6 +238,76 @@ class DeepgramTests(unittest.TestCase):
         self.assertEqual(json.loads(replies["f1"]["content"])["status"], "배송 완료")
         self.assertEqual(mark["mark"]["name"], "katcloud:transfer_call")
         self.assertEqual(transfer["transfer"], {"targets": [{"number": "01011112222"}], "onFail": "resume"})
+        # the think model is a text model: the built-in actions carry the last words
+        self.assertEqual(functions[1]["parameters"]["required"], ["message"])
+        self.assertEqual(functions[0]["parameters"]["required"], ["order_id"])
+
+    def _hang_up(self, spoke_first):
+        """The model calls hang_up after the caller's words; ``spoke_first``: the agent already answered."""
+
+        async def model(ws, state):
+            await until(state, lambda m: m.get("type") == "Settings")
+            await ws.send(json.dumps({"type": "SettingsApplied"}))
+            await ws.send(json.dumps({"type": "ConversationText", "role": "assistant", "content": "Hello."}))
+            await ws.send(json.dumps({"type": "ConversationText", "role": "user", "content": "Please hang up now."}))
+            if spoke_first:
+                await ws.send(json.dumps({"type": "ConversationText", "role": "assistant", "content": "Bye now."}))
+            fn = {"id": "h1", "name": "hang_up", "arguments": '{"message":"Goodbye!"}', "client_side": True}
+            await ws.send(json.dumps({"type": "FunctionCallRequest", "functions": [fn]}))
+            await until(state, lambda m: m.get("id") == "h1")
+            state["first_done"] = len(state["messages"])
+            await ws.send(json.dumps({"type": "AgentAudioDone"}))  # the end of an earlier answer
+            await asyncio.sleep(0.2)
+            state["mark_early"] = state.get("mark_seen", False)
+            if not spoke_first:
+                await ws.send(json.dumps({"type": "AgentStartedSpeaking"}))
+                await ws.send(json.dumps({"type": "ConversationText", "role": "assistant", "content": "Goodbye!"}))
+                await ws.send(b"\xff" * 160)
+                await ws.send(json.dumps({"type": "AgentAudioDone"}))
+
+        async def drive(ws, state):
+            while True:
+                msg = await recv_json(ws)
+                if msg["event"] == "mark":
+                    break
+            state["mark_seen"] = True
+            await ws.send(json.dumps({"event": "mark", "streamSid": "MZ1", "mark": msg["mark"]}))
+            try:
+                while True:
+                    await asyncio.wait_for(ws.recv(), 3)
+            except _ws.WebSocketClosed as closed:
+                return msg["mark"]["name"], closed.code
+
+        return run(bridge(model, lambda url: deepgram_agent(api_key="k", instructions="x", url=url), drive))
+
+    def test_hang_up_without_words_says_them_first(self):
+        state, out = self._hang_up(spoke_first=False)
+        kinds = [m.get("type") for m in state["messages"]]
+        self.assertEqual(state["messages"][kinds.index("InjectAgentMessage")], {"type": "InjectAgentMessage", "message": "Goodbye!"})
+        self.assertLess(kinds.index("InjectAgentMessage"), kinds.index("FunctionCallResponse"))
+        self.assertFalse(state["mark_early"])  # not after the AgentAudioDone of an earlier answer
+        self.assertEqual(out, ("katcloud:hang_up", 1000))
+
+    def test_hang_up_after_words_says_nothing_more(self):
+        state, out = self._hang_up(spoke_first=True)
+        self.assertNotIn("InjectAgentMessage", [m.get("type") for m in state["messages"]])
+        self.assertEqual(out, ("katcloud:hang_up", 1000))
+
+    def test_refused_last_words(self):
+        async def model(ws, state):
+            await until(state, lambda m: m.get("type") == "Settings")
+            await ws.send(json.dumps({"type": "SettingsApplied"}))
+            fn = {"id": "h1", "name": "hang_up", "arguments": '{"message":"Goodbye!"}', "client_side": True}
+            await ws.send(json.dumps({"type": "FunctionCallRequest", "functions": [fn]}))
+            await until(state, lambda m: m.get("type") == "InjectAgentMessage")
+            await ws.send(json.dumps({"type": "InjectionRefused"}))
+            await ws.send(json.dumps({"type": "AgentAudioDone"}))
+
+        async def drive(ws, state):
+            return await hung_up_after_mark(ws)
+
+        _, out = run(bridge(model, lambda url: deepgram_agent(api_key="k", instructions="x", url=url), drive))
+        self.assertEqual(out, ("katcloud:hang_up", 1000))
 
 
 class ElevenLabsTests(unittest.TestCase):

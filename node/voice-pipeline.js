@@ -13,6 +13,7 @@ import {
   _Toolbox as Toolbox,
   _TRANSFER_FAILED as TRANSFER_FAILED,
   _keyPressed as keyPressed,
+  _lastWords as lastWords,
 } from './voice.js';
 
 /** A speech or model service answered with an error. */
@@ -358,26 +359,6 @@ export function _splitSentence(text, minimum = 12) {
   return [null, text];
 }
 
-const spoken = (name, description, what) => ({
-  name,
-  description,
-  parameters: { type: 'object', properties: { message: { type: 'string', description: what } }, required: ['message'] },
-});
-// Text models rarely put words and a tool call in one reply, so the last words travel inside the tool call.
-const ACTION_SPECS = {
-  hang_up: spoken(
-    'hang_up',
-    'End the phone call. Use it when the caller asks to hang up or the conversation is finished. ' +
-      'The call stays open until you call this.',
-    'A short goodbye, spoken to the caller before the call ends.',
-  ),
-  transfer_call: spoken(
-    'transfer_call',
-    'Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help.',
-    'What to tell the caller before connecting them, for example that you are putting them through.',
-  ),
-};
-
 /** After an interruption: a reply whose tool calls did not all get results must not stay in the history. */
 export function _dropUnansweredToolCalls(history) {
   for (let i = history.length - 1; i >= 0; i--) {
@@ -406,7 +387,7 @@ export function pipeline(opts) {
   const { stt, llm, tts, instructions, greeting, onEvent, maxToolRounds = 5 } = opts;
   return async (call) => {
     const toolbox = new Toolbox(call, opts);
-    const specs = toolbox.specs.map((spec) => (toolbox.isAction(spec.name) ? ACTION_SPECS[spec.name] : spec));
+    const specs = toolbox.spokenSpecs;
     const history = [{ role: 'system', content: instructions }];
     const session = await stt.connect(call);
     let current = null; // { abort: AbortController, done: Promise }
@@ -487,13 +468,7 @@ export function pipeline(opts) {
           let quiet = true;
           for (const tc of toolCalls) {
             await notify({ type: 'tool_call', name: tc.name, arguments: tc.arguments });
-            if (toolbox.isAction(tc.name) && !spoke) {
-              let last = '';
-              try {
-                last = String(JSON.parse(tc.arguments || '{}').message || '');
-              } catch {}
-              await speak(last, signal);
-            }
+            if (toolbox.isAction(tc.name) && !spoke) await speak(lastWords(tc.arguments), signal);
             const output = await toolbox.run(tc.name, tc.arguments);
             history.push({ role: 'tool', tool_call_id: tc.id, content: output });
             quiet = quiet && !toolbox.wantsReply(tc.name, output);
