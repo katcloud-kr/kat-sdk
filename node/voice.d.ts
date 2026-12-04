@@ -109,6 +109,16 @@ export declare class MediaStreamServer {
 
 type OnEvent = (call: Call, event: Record<string, any>) => any;
 
+/** A function the voice model may call during the call. */
+export interface VoiceTool {
+  name: string;
+  description?: string;
+  /** JSON schema of the arguments. Defaults to no arguments. */
+  parameters?: Record<string, any>;
+  /** Return text or any JSON value; it is given back to the model. Errors are reported to the model. */
+  handler: (args: Record<string, any>, call: Call) => any;
+}
+
 export declare function openaiRealtime(opts: {
   apiKey: string;
   instructions: string;
@@ -122,6 +132,8 @@ export declare function openaiRealtime(opts: {
   hangup?: boolean;
   /** Numbers the model may hand the call to (`transfer_call` tool, inbound calls only). */
   transferTo?: TransferTarget[];
+  /** Your own functions the model may call. The handler's return value goes back to the model. */
+  tools?: VoiceTool[];
 }): CallHandler;
 
 export declare function geminiLive(opts: {
@@ -133,6 +145,12 @@ export declare function geminiLive(opts: {
   setup?: Record<string, any>;
   url?: string;
   onEvent?: OnEvent;
+  /** Let the model end the call with a `hang_up` tool (default true). */
+  hangup?: boolean;
+  /** Numbers the model may hand the call to (`transfer_call` tool, inbound calls only). */
+  transferTo?: TransferTarget[];
+  /** Your own functions the model may call. The handler's return value goes back to the model. */
+  tools?: VoiceTool[];
 }): CallHandler;
 
 export declare function elevenlabsAgent(opts: {
@@ -144,6 +162,12 @@ export declare function elevenlabsAgent(opts: {
   url?: string;
   signedUrlEndpoint?: string;
   onEvent?: OnEvent;
+  /** Hang up after the agent's last words when it ends the conversation; also handles a `hang_up` client tool. */
+  hangup?: boolean;
+  /** Numbers for a `transfer_call` client tool defined on the agent (inbound calls only). */
+  transferTo?: TransferTarget[];
+  /** Handlers for the client tools defined on the agent in ElevenLabs, matched by name. */
+  tools?: VoiceTool[];
 }): CallHandler;
 
 export declare function deepgramAgent(opts: {
@@ -157,4 +181,10 @@ export declare function deepgramAgent(opts: {
   url?: string;
   keepAliveMs?: number;
   onEvent?: OnEvent;
+  /** Let the model end the call with a `hang_up` tool (default true). */
+  hangup?: boolean;
+  /** Numbers the model may hand the call to (`transfer_call` tool, inbound calls only). */
+  transferTo?: TransferTarget[];
+  /** Your own functions the model may call. The handler's return value goes back to the model. */
+  tools?: VoiceTool[];
 }): CallHandler;

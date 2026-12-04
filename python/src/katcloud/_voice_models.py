@@ -10,6 +10,7 @@ import urllib.request
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from . import _ws
+from ._voice_tools import TRANSFER_FAILED, Toolbox
 
 GEMINI_LIVE_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -51,7 +52,7 @@ async def _notify(on_event: Any, call: Any, event: Dict[str, Any]) -> None:
             await result
 
 
-async def _run(model_ws: "_ws.WebSocket", *coros: Awaitable[Any]) -> None:
+async def _run(model_ws: "_ws.WebSocket", *coros: Awaitable[Any], toolbox: Any = None) -> None:
     """Run the pumps until the first one ends, then stop the rest and close the model socket."""
     tasks: List["asyncio.Future[Any]"] = [asyncio.ensure_future(c) for c in coros]
     try:
@@ -66,6 +67,8 @@ async def _run(model_ws: "_ws.WebSocket", *coros: Awaitable[Any]) -> None:
     finally:
         for t in tasks:
             t.cancel()
+        if toolbox is not None:
+            toolbox.close()
         await model_ws.close(1000)
 
 
@@ -89,12 +92,19 @@ def gemini_live(
     url: str = GEMINI_LIVE_URL,
     on_event: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
     ssl: Any = None,
+    hangup: bool = True,
+    transfer_to: Optional[List[Any]] = None,
+    tools: Optional[List[Any]] = None,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler that connects the caller to a Google Gemini Live model.
 
     The caller's audio is sent as 16-bit PCM at 8 kHz and the model's 24 kHz
     speech is converted back to the call's codec. ``setup`` is merged into the
     ``setup`` message (tools, transcription, voice activity settings).
+
+    ``tools``, ``hangup`` and ``transfer_to`` work as in
+    :func:`katcloud.voice.openai_realtime`: your own functions the model may
+    call, a ``hang_up`` tool (on by default) and a ``transfer_call`` tool.
     """
 
     async def handler(call: Any) -> None:
@@ -108,10 +118,33 @@ def gemini_live(
             config["generationConfig"]["speechConfig"] = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}
         if setup:
             _merge(config, setup)
+        toolbox = Toolbox(call, tools, hangup, transfer_to)
+        if toolbox.specs:
+            declarations = []
+            for spec in toolbox.specs:
+                if not spec["parameters"].get("properties"):
+                    spec = {"name": spec["name"], "description": spec["description"]}
+                declarations.append(spec)
+            config["tools"] = list(config.get("tools") or []) + [{"functionDeclarations": declarations}]
+
+        async def say(text: str) -> None:
+            turn = {"role": "user", "parts": [{"text": text}]}
+            await model_ws.send(_dumps({"clientContent": {"turns": [turn], "turnComplete": True}}))
+
+        async def answer(fc: Dict[str, Any]) -> None:
+            output = await toolbox.run(fc["name"], fc.get("args"))
+            reply = {"id": fc.get("id"), "name": fc["name"], "response": {"result": output}}
+            await model_ws.send(_dumps({"toolResponse": {"functionResponses": [reply]}}))
 
         async def phone_to_model() -> None:
             async for event in call:
-                if event.type == "media" and event.payload:
+                if event.type != "media":
+                    result = await toolbox.phone_event(event)
+                    if result == "end":
+                        return
+                    if result == "transfer_failed":
+                        await say(TRANSFER_FAILED)
+                elif event.payload:
                     pcm = _g711_to_pcm(call, event.audio)
                     await model_ws.send(
                         _dumps(
@@ -125,8 +158,6 @@ def gemini_live(
                             }
                         )
                     )
-                elif event.type == "stop":
-                    return
 
         async def model_to_phone() -> None:
             while True:
@@ -139,7 +170,16 @@ def gemini_live(
                 for part in (content.get("modelTurn") or {}).get("parts") or []:
                     data = (part.get("inlineData") or {}).get("data")
                     if data:
+                        toolbox.heard_audio()
                         await call.send_pcm16(base64.b64decode(data), 24000)
+                for fc in (event.get("toolCall") or {}).get("functionCalls") or []:
+                    if toolbox.knows(fc.get("name")):
+                        if toolbox.is_action(fc["name"]):
+                            await answer(fc)
+                        else:
+                            toolbox.spawn(answer(fc))
+                if content.get("turnComplete"):
+                    await toolbox.turn_done()
                 await _notify(on_event, call, event)
 
         try:
@@ -151,28 +191,14 @@ def gemini_live(
                     if "setupComplete" in event:
                         break
             if greeting:
-                await model_ws.send(
-                    _dumps(
-                        {
-                            "clientContent": {
-                                "turns": [
-                                    {
-                                        "role": "user",
-                                        "parts": [{"text": "Greet the caller by saying exactly: " + greeting}],
-                                    }
-                                ],
-                                "turnComplete": True,
-                            }
-                        }
-                    )
-                )
+                await say("Greet the caller by saying exactly: " + greeting)
         except _ws.WebSocketClosed:
             await model_ws.close(1000)
             return
         except BaseException:
             await model_ws.close(1000)
             raise
-        await _run(model_ws, phone_to_model(), model_to_phone())
+        await _run(model_ws, phone_to_model(), model_to_phone(), toolbox=toolbox)
 
     return handler
 
@@ -207,6 +233,9 @@ def elevenlabs_agent(
     signed_url_endpoint: str = ELEVENLABS_SIGNED_URL,
     on_event: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
     ssl: Any = None,
+    hangup: bool = True,
+    transfer_to: Optional[List[Any]] = None,
+    tools: Optional[List[Any]] = None,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler that connects the caller to an ElevenLabs agent.
 
@@ -217,6 +246,13 @@ def elevenlabs_agent(
 
     The audio formats are the ones set on the agent. ``ulaw_8000`` on both
     sides passes phone audio straight through; PCM formats are converted.
+
+    ``tools``: handlers for the agent's *client tools*. The tools themselves
+    (name, description, parameters) are defined on the agent in ElevenLabs;
+    here a function with the same name runs them. ``hang_up`` and
+    ``transfer_call`` (with ``transfer_to``) are handled the same way when the
+    agent has client tools with those names. When the agent ends the
+    conversation itself, the call is hung up after its last words have played.
     """
 
     async def handler(call: Any) -> None:
@@ -240,6 +276,14 @@ def elevenlabs_agent(
             _merge(first, init)
         formats = {"in": "pcm_16000", "out": "pcm_16000"}
         ready = asyncio.Event()
+        toolbox = Toolbox(call, tools, hangup, transfer_to, quiet_seconds=1.5)
+        agent_left = {"v": False}
+
+        async def answer(tc: Dict[str, Any]) -> None:
+            output = await toolbox.run(tc["tool_name"], tc.get("parameters"))
+            reply = {"type": "client_tool_result", "tool_call_id": tc.get("tool_call_id"), "result": output}
+            reply["is_error"] = output.startswith("error:")
+            await model_ws.send(_dumps(reply))
 
         def to_model(data: bytes) -> bytes:
             fmt = formats["in"]
@@ -259,15 +303,33 @@ def elevenlabs_agent(
 
         async def phone_to_model() -> None:
             async for event in call:
+                if event.type == "media" and agent_left["v"]:
+                    continue  # only waiting for the agent's last words to play
                 if event.type == "media" and event.payload and ready.is_set():
                     chunk = to_model(event.audio)
                     await model_ws.send(_dumps({"user_audio_chunk": base64.b64encode(chunk).decode("ascii")}))
-                elif event.type == "stop":
-                    return
+                elif event.type != "media":
+                    result = await toolbox.phone_event(event)
+                    if result == "end":
+                        return
+                    if result == "transfer_failed":
+                        await model_ws.send(_dumps({"type": "user_message", "text": TRANSFER_FAILED}))
 
         async def model_to_phone() -> None:
             while True:
-                event = _loads(await model_ws.recv())
+                try:
+                    event = _loads(await model_ws.recv())
+                except _ws.WebSocketClosed:
+                    if not ready.is_set() or call.ended:
+                        raise
+                    # The agent ended the conversation: hang up once its last words have played.
+                    if "hang_up" not in toolbox.actions:
+                        toolbox.actions.append("hang_up")
+                    agent_left["v"] = True
+                    toolbox.pending = "hang_up"
+                    await toolbox.turn_done()
+                    await asyncio.sleep(15)
+                    raise
                 if event is None:
                     continue
                 kind = event.get("type")
@@ -279,9 +341,17 @@ def elevenlabs_agent(
                 elif kind == "audio":
                     payload = (event.get("audio_event") or {}).get("audio_base_64")
                     if payload:
+                        toolbox.heard_audio()
                         await to_phone(payload)
                 elif kind == "interruption":
                     await call.clear()
+                elif kind == "client_tool_call":
+                    tc = event.get("client_tool_call") or {}
+                    if toolbox.knows(tc.get("tool_name")):
+                        if toolbox.is_action(tc["tool_name"]):
+                            await answer(tc)
+                        else:
+                            toolbox.spawn(answer(tc))
                 elif kind == "ping":
                     await model_ws.send(
                         _dumps({"type": "pong", "event_id": (event.get("ping_event") or {}).get("event_id")})
@@ -292,7 +362,7 @@ def elevenlabs_agent(
             await model_ws.send(_dumps(first))
         except _ws.WebSocketClosed:
             return
-        await _run(model_ws, phone_to_model(), model_to_phone())
+        await _run(model_ws, phone_to_model(), model_to_phone(), toolbox=toolbox)
 
     return handler
 
@@ -313,6 +383,9 @@ def deepgram_agent(
     keep_alive_seconds: float = 5.0,
     on_event: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
     ssl: Any = None,
+    hangup: bool = True,
+    transfer_to: Optional[List[Any]] = None,
+    tools: Optional[List[Any]] = None,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler that connects the caller to a Deepgram Voice Agent.
 
@@ -320,6 +393,10 @@ def deepgram_agent(
     and ``speak`` are the provider objects of the ``Settings`` message, for
     example ``think={"type": "open_ai", "model": "gpt-4o-mini"}``; ``settings``
     is merged into the whole message.
+
+    ``tools``, ``hangup`` and ``transfer_to`` work as in
+    :func:`katcloud.voice.openai_realtime`: your own functions the model may
+    call, a ``hang_up`` tool (on by default) and a ``transfer_call`` tool.
     """
 
     async def handler(call: Any) -> None:
@@ -339,21 +416,35 @@ def deepgram_agent(
         }
         if greeting:
             config["agent"]["greeting"] = greeting
+        toolbox = Toolbox(call, tools, hangup, transfer_to)
+        if toolbox.specs:
+            config["agent"]["think"]["functions"] = toolbox.specs
         if settings:
             _merge(config, settings)
         ready = asyncio.Event()
 
+        async def answer(fc: Dict[str, Any]) -> None:
+            output = await toolbox.run(fc["name"], fc.get("arguments"))
+            reply = {"type": "FunctionCallResponse", "id": fc.get("id"), "name": fc["name"], "content": output}
+            await model_ws.send(_dumps(reply))
+
         async def phone_to_model() -> None:
             async for event in call:
-                if event.type == "media" and event.payload and ready.is_set():
-                    await model_ws.send(event.audio)
-                elif event.type == "stop":
+                if event.type == "media":
+                    if event.payload and ready.is_set():
+                        await model_ws.send(event.audio)
+                    continue
+                result = await toolbox.phone_event(event)
+                if result == "end":
                     return
+                if result == "transfer_failed":
+                    await model_ws.send(_dumps({"type": "InjectUserMessage", "content": TRANSFER_FAILED}))
 
         async def model_to_phone() -> None:
             while True:
                 raw = await model_ws.recv()
                 if isinstance(raw, (bytes, bytearray)):
+                    toolbox.heard_audio()
                     await call.send_audio(bytes(raw))
                     continue
                 event = _loads(raw)
@@ -364,6 +455,15 @@ def deepgram_agent(
                     ready.set()
                 elif kind == "UserStartedSpeaking":
                     await call.clear()
+                elif kind == "FunctionCallRequest":
+                    for fc in event.get("functions") or []:
+                        if fc.get("client_side", True) and toolbox.knows(fc.get("name")):
+                            if toolbox.is_action(fc["name"]):
+                                await answer(fc)
+                            else:
+                                toolbox.spawn(answer(fc))
+                elif kind == "AgentAudioDone":
+                    await toolbox.turn_done()
                 await _notify(on_event, call, event)
 
         async def keep_alive() -> None:
@@ -375,6 +475,6 @@ def deepgram_agent(
             await model_ws.send(_dumps(config))
         except _ws.WebSocketClosed:
             return
-        await _run(model_ws, phone_to_model(), model_to_phone(), keep_alive())
+        await _run(model_ws, phone_to_model(), model_to_phone(), keep_alive(), toolbox=toolbox)
 
     return handler

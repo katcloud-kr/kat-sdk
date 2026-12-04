@@ -80,6 +80,7 @@ class GeminiTests(unittest.TestCase):
                     greeting="안녕하세요",
                     setup={"inputAudioTranscription": {}},
                     url=url,
+                    hangup=False,
                 ),
                 drive,
             )
@@ -229,6 +230,7 @@ class DeepgramTests(unittest.TestCase):
                     settings={"agent": {"listen": {"provider": {"language": "ko"}}}},
                     url=url,
                     keep_alive_seconds=0.05,
+                    hangup=False,
                 ),
                 drive,
                 start,

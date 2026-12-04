@@ -310,7 +310,7 @@ test('geminiLive', async () => {
       }
     },
     (url) =>
-      geminiLive({ apiKey: 'g-key', instructions: 'Be brief.', voice: 'Kore', greeting: '안녕하세요', setup: { inputAudioTranscription: {} }, url }),
+      geminiLive({ apiKey: 'g-key', instructions: 'Be brief.', voice: 'Kore', greeting: '안녕하세요', setup: { inputAudioTranscription: {} }, url, hangup: false }),
     async (ws) => {
       ws.send(media(fill(0xff)));
       return [await recvJson(ws), await recvJson(ws)];
@@ -411,6 +411,7 @@ test('deepgramAgent', async () => {
         settings: { agent: { listen: { provider: { language: 'ko' } } } },
         url,
         keepAliveMs: 50,
+        hangup: false,
       }),
     async (ws) => {
       const got = await sendUntil(ws, fill(0x55), 2);

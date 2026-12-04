@@ -663,7 +663,6 @@ function parse(raw) {
 
 const MARK_PREFIX = 'katcloud:';
 const HANGUP_TOOL = {
-  type: 'function',
   name: 'hang_up',
   description:
     'End the phone call. Use it when the caller asks to hang up or the conversation is finished. ' +
@@ -671,16 +670,109 @@ const HANGUP_TOOL = {
   parameters: { type: 'object', properties: {} },
 };
 const TRANSFER_TOOL = {
-  type: 'function',
   name: 'transfer_call',
   description:
     'Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help. ' +
     'Tell the caller you are connecting them first, in the same turn, then call this.',
   parameters: { type: 'object', properties: {} },
 };
+const TRANSFER_FAILED = '(System: the transfer failed, nobody answered. Tell the caller.)';
+
+/**
+ * The tools of one call: runs your handlers and carries out hang-up / transfer once the model's words
+ * have played. A tool is `{ name, description?, parameters?, handler(args, call) }`.
+ */
+class Toolbox {
+  constructor(call, { tools, hangup = true, transferTo } = {}, quietMs = 8000) {
+    this.call = call;
+    this.transferTo = transferTo ?? [];
+    this.quietMs = quietMs;
+    this.tools = new Map();
+    for (const t of tools ?? []) {
+      if (!t?.name || typeof t.handler !== 'function') throw new TypeError("a tool needs 'name' and a 'handler' function");
+      this.tools.set(t.name, t);
+    }
+    this.actions = [];
+    if (hangup) this.actions.push('hang_up');
+    if (this.transferTo.length && call.direction !== 'outbound') this.actions.push('transfer_call');
+    this.pending = null;
+    this.lastAudio = Date.now();
+    this.timer = null;
+  }
+
+  /** `{ name, description, parameters }` for every tool, your own first. */
+  get specs() {
+    const own = [...this.tools.values()].map((t) => ({
+      name: t.name,
+      description: t.description ?? '',
+      parameters: t.parameters ?? { type: 'object', properties: {} },
+    }));
+    const builtin = this.actions.filter((a) => !this.tools.has(a)).map((a) => ({ ...(a === 'hang_up' ? HANGUP_TOOL : TRANSFER_TOOL) }));
+    return [...own, ...builtin];
+  }
+
+  knows(name) {
+    return this.tools.has(name) || this.actions.includes(name);
+  }
+
+  isAction(name) {
+    return this.actions.includes(name) && !this.tools.has(name);
+  }
+
+  /** Run one tool and return its result as text. Errors come back as text too, for the model to read. */
+  async run(name, args) {
+    if (this.isAction(name)) {
+      this.pending = name;
+      this.timer ??= setInterval(() => {
+        // fallback for models that do not report the end of a turn
+        if (this.pending && Date.now() - this.lastAudio >= this.quietMs) this.turnDone();
+      }, 200);
+      this.lastAudio = Date.now();
+      return 'ok';
+    }
+    const tool = this.tools.get(name);
+    if (!tool) return `error: unknown tool ${name}`;
+    try {
+      if (typeof args === 'string') args = args.trim() ? JSON.parse(args) : {};
+      const result = await tool.handler(args ?? {}, this.call);
+      if (result === undefined || result === null) return 'ok';
+      return typeof result === 'string' ? result : JSON.stringify(result);
+    } catch (e) {
+      return `error: ${e?.message || e}`;
+    }
+  }
+
+  heardAudio() {
+    this.lastAudio = Date.now();
+  }
+
+  /** The model finished speaking: ask KAT to tell us when everything said so far has played. */
+  turnDone() {
+    if (!this.pending) return;
+    const action = this.pending;
+    this.pending = null;
+    this.call.mark(MARK_PREFIX + action);
+  }
+
+  /** Handle a non-audio event from the phone. Returns 'end', 'transfer_failed' or null. */
+  phoneEvent(event) {
+    if (event.type === 'stop') return 'end';
+    if (event.type === 'mark' && event.name === MARK_PREFIX + 'hang_up') return 'end'; // the handler returns = hang up
+    if (event.type === 'mark' && event.name === MARK_PREFIX + 'transfer_call') {
+      this.call.transfer(this.transferTo, { onFail: 'resume' });
+    } else if (event.type === 'transfer.failed') return 'transfer_failed';
+    return null;
+  }
+
+  close() {
+    clearInterval(this.timer);
+    this.timer = null;
+  }
+}
 
 const withQuery = (url, query) => `${url}${url.includes('?') ? '&' : '?'}${query}`;
 const g711ToPcm = (call, data) => (call.codec === 'PCMA' ? alawToPcm16(data) : ulawToPcm16(data));
+const detach = (promise) => void promise.catch(() => {}); // a slow tool must not hold up the audio
 
 /** Run both directions until one ends, then close the model socket. */
 async function run(modelWs, phoneToModel, modelToPhone, cleanup) {
@@ -699,18 +791,20 @@ async function run(modelWs, phoneToModel, modelToPhone, cleanup) {
  * Call handler: connect the caller to an OpenAI Realtime model. Audio passes straight through as G.711
  * and the model is cut off when the caller starts talking.
  *
+ * `tools`: your own functions the model may call, `{ name, description, parameters, handler(args, call) }`;
+ * the handler's return value is given back to the model.
  * `hangup` (default true) lets the model end the call with a `hang_up` tool, after its last words have
  * played. `transferTo` lists numbers the model may hand the call to (`transfer_call` tool, inbound only).
  * @param {{ apiKey: string, instructions: string, model?: string, voice?: string, greeting?: string,
  *   session?: object, url?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
- *   transferTo?: Array<string | { number: string, timeoutSec?: number }> }} opts
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[] }} opts
  */
 export function openaiRealtime(opts) {
   const { apiKey, instructions, model = 'gpt-realtime-2.1', voice, greeting, session, onEvent } = opts;
-  const { hangup = true, transferTo } = opts;
   const url = opts.url ?? 'wss://api.openai.com/v1/realtime';
   return async (call) => {
     const fmt = call.codec === 'PCMA' ? 'audio/pcma' : 'audio/pcmu';
+    const toolbox = new Toolbox(call, opts);
     const ws = await connectWebSocket(withQuery(url, `model=${encodeURIComponent(model)}`), {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
@@ -721,43 +815,35 @@ export function openaiRealtime(opts) {
     };
     if (voice) config.audio.output.voice = voice;
     if (session) merge(config, session);
-    const ownTools = [];
-    if (hangup) ownTools.push(HANGUP_TOOL);
-    if (transferTo?.length && call.direction !== 'outbound') ownTools.push(TRANSFER_TOOL);
-    if (ownTools.length) config.tools = [...(config.tools ?? []), ...ownTools];
-    let pending = null; // tool the model called; carried out once its words have played
-    ws.send(JSON.stringify({ type: 'session.update', session: config }));
-    if (greeting) {
-      ws.send(
-        JSON.stringify({
-          type: 'response.create',
-          response: { instructions: 'Greet the caller by saying exactly: ' + greeting },
-        }),
-      );
-    }
+    const specs = toolbox.specs;
+    if (specs.length) config.tools = [...(config.tools ?? []), ...specs.map((s) => ({ type: 'function', ...s }))];
+    let active = false; // a response is in progress, so a new one may not be requested yet
+    let waiting = []; // tool results that still need the model to speak
+    const send = (message) => ws.send(JSON.stringify(message));
+    const say = (text) => {
+      send({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
+      send({ type: 'response.create' });
+    };
+    const answer = async (item, followUp) => {
+      const output = await toolbox.run(item.name, item.arguments);
+      send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: item.call_id, output } });
+      if (!followUp) return;
+      if (active) await new Promise((resolve) => waiting.push(resolve));
+      send({ type: 'response.create' });
+    };
+    send({ type: 'session.update', session: config });
+    if (greeting) send({ type: 'response.create', response: { instructions: 'Greet the caller by saying exactly: ' + greeting } });
     await run(
       ws,
       async () => {
         for await (const event of call) {
-          if (event.type === 'media' && event.payload) {
-            if (!ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: event.payload }))) return;
-          } else if (event.type === 'mark' && event.name === MARK_PREFIX + 'hang_up') {
-            return; // returning ends the handler, which hangs up
-          } else if (event.type === 'mark' && event.name === MARK_PREFIX + 'transfer_call') {
-            call.transfer(transferTo ?? [], { onFail: 'resume' });
-          } else if (event.type === 'transfer.failed') {
-            ws.send(
-              JSON.stringify({
-                type: 'conversation.item.create',
-                item: {
-                  type: 'message',
-                  role: 'user',
-                  content: [{ type: 'input_text', text: '(System: the transfer failed, nobody answered. Tell the caller.)' }],
-                },
-              }),
-            );
-            ws.send(JSON.stringify({ type: 'response.create' }));
-          } else if (event.type === 'stop') return;
+          if (event.type === 'media') {
+            if (event.payload && !send({ type: 'input_audio_buffer.append', audio: event.payload })) return;
+            continue;
+          }
+          const result = toolbox.phoneEvent(event);
+          if (result === 'end') return;
+          if (result === 'transfer_failed') say(TRANSFER_FAILED);
         }
       },
       async () => {
@@ -765,26 +851,27 @@ export function openaiRealtime(opts) {
           const event = parse(await ws.recv());
           if (!event) continue;
           if (event.type === 'response.output_audio.delta' || event.type === 'response.audio.delta') {
-            if (event.delta) call.sendAudioBase64(event.delta);
+            if (event.delta) {
+              toolbox.heardAudio();
+              call.sendAudioBase64(event.delta);
+            }
           } else if (event.type === 'input_audio_buffer.speech_started') call.clear();
+          else if (event.type === 'response.created') active = true;
           else if (event.type === 'response.output_item.done') {
             const item = event.item ?? {};
-            if (item.type === 'function_call' && (item.name === 'hang_up' || item.name === 'transfer_call')) {
-              pending = item.name;
-              ws.send(
-                JSON.stringify({
-                  type: 'conversation.item.create',
-                  item: { type: 'function_call_output', call_id: item.call_id, output: 'ok' },
-                }),
-              );
+            if (item.type === 'function_call' && toolbox.knows(item.name)) {
+              if (toolbox.isAction(item.name)) await answer(item, false);
+              else detach(answer(item, true));
             }
-          } else if (event.type === 'response.done' && pending) {
-            call.mark(MARK_PREFIX + pending); // comes back once everything said so far has played
-            pending = null;
+          } else if (event.type === 'response.done') {
+            active = false;
+            for (const resolve of waiting.splice(0)) resolve();
+            toolbox.turnDone(); // the mark comes back once everything said so far has played
           }
           await onEvent?.(call, event);
         }
       },
+      () => toolbox.close(),
     );
   };
 }
@@ -792,8 +879,10 @@ export function openaiRealtime(opts) {
 /**
  * Call handler: connect the caller to a Google Gemini Live model. Caller audio is sent as 16-bit PCM at
  * 8 kHz; the model's 24 kHz speech is converted back to the call's codec.
+ * `tools`, `hangup` and `transferTo` work as in `openaiRealtime`.
  * @param {{ apiKey: string, instructions: string, model?: string, voice?: string, greeting?: string,
- *   setup?: object, url?: string, onEvent?: (call: Call, event: any) => any }} opts
+ *   setup?: object, url?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[] }} opts
  */
 export function geminiLive(opts) {
   const { apiKey, instructions, model = 'gemini-4-live', voice, greeting, setup, onEvent } = opts;
@@ -801,6 +890,7 @@ export function geminiLive(opts) {
     opts.url ??
     'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
   return async (call) => {
+    const toolbox = new Toolbox(call, opts);
     const ws = await connectWebSocket(withQuery(url, `key=${encodeURIComponent(apiKey)}`));
     const config = {
       model: model.startsWith('models/') ? model : 'models/' + model,
@@ -809,6 +899,20 @@ export function geminiLive(opts) {
     };
     if (voice) config.generationConfig.speechConfig = { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } };
     if (setup) merge(config, setup);
+    const specs = toolbox.specs;
+    if (specs.length) {
+      // no empty schema for tools without arguments
+      const functionDeclarations = specs.map((s) =>
+        Object.keys(s.parameters.properties ?? {}).length ? s : { name: s.name, description: s.description },
+      );
+      config.tools = [...(config.tools ?? []), { functionDeclarations }];
+    }
+    const say = (text) =>
+      ws.send(JSON.stringify({ clientContent: { turns: [{ role: 'user', parts: [{ text }] }], turnComplete: true } }));
+    const answer = async (fc) => {
+      const result = await toolbox.run(fc.name, fc.args);
+      ws.send(JSON.stringify({ toolResponse: { functionResponses: [{ id: fc.id, name: fc.name, response: { result } }] } }));
+    };
     try {
       ws.send(JSON.stringify({ setup: config }));
       while (true) {
@@ -822,24 +926,20 @@ export function geminiLive(opts) {
       if (e instanceof WebSocketClosed) return;
       throw e;
     }
-    if (greeting) {
-      ws.send(
-        JSON.stringify({
-          clientContent: {
-            turns: [{ role: 'user', parts: [{ text: 'Greet the caller by saying exactly: ' + greeting }] }],
-            turnComplete: true,
-          },
-        }),
-      );
-    }
+    if (greeting) say('Greet the caller by saying exactly: ' + greeting);
     await run(
       ws,
       async () => {
         for await (const event of call) {
-          if (event.type === 'media' && event.payload) {
+          if (event.type === 'media') {
+            if (!event.payload) continue;
             const data = g711ToPcm(call, event.audio).toString('base64');
             if (!ws.send(JSON.stringify({ realtimeInput: { audio: { data, mimeType: 'audio/pcm;rate=8000' } } }))) return;
-          } else if (event.type === 'stop') return;
+            continue;
+          }
+          const result = toolbox.phoneEvent(event);
+          if (result === 'end') return;
+          if (result === 'transfer_failed') say(TRANSFER_FAILED);
         }
       },
       async () => {
@@ -850,28 +950,46 @@ export function geminiLive(opts) {
           if (content.interrupted) call.clear();
           for (const part of content.modelTurn?.parts || []) {
             const data = part.inlineData?.data;
-            if (data) call.sendPcm16(Buffer.from(data, 'base64'), 24000);
+            if (data) {
+              toolbox.heardAudio();
+              call.sendPcm16(Buffer.from(data, 'base64'), 24000);
+            }
           }
+          for (const fc of event.toolCall?.functionCalls || []) {
+            if (!toolbox.knows(fc.name)) continue;
+            if (toolbox.isAction(fc.name)) await answer(fc);
+            else detach(answer(fc));
+          }
+          if (content.turnComplete) toolbox.turnDone();
           await onEvent?.(call, event);
         }
       },
+      () => toolbox.close(),
     );
   };
 }
 
 const formatRate = (fmt) => Number(String(fmt).split('_')[1]) || 16000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Call handler: connect the caller to an ElevenLabs agent. `apiKey` is needed for private agents.
  * The audio formats are the ones set on the agent: `ulaw_8000` passes straight through, PCM is converted.
+ *
+ * `tools`: handlers for the agent's client tools. The tools themselves are defined on the agent in
+ * ElevenLabs; here a handler with the same name runs them (`hang_up` / `transfer_call` included, when the
+ * agent has client tools with those names). When the agent ends the conversation itself, the call is hung
+ * up after its last words have played.
  * @param {{ agentId: string, apiKey?: string, instructions?: string, greeting?: string, init?: object,
- *   url?: string, signedUrlEndpoint?: string, onEvent?: (call: Call, event: any) => any }} opts
+ *   url?: string, signedUrlEndpoint?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[] }} opts
  */
 export function elevenlabsAgent(opts) {
   const { agentId, apiKey, instructions, greeting, init, onEvent } = opts;
   const url = opts.url ?? 'wss://api.elevenlabs.io/v1/convai/conversation';
   const signedUrlEndpoint = opts.signedUrlEndpoint ?? 'https://api.elevenlabs.io/v1/convai/conversation/get-signed-url';
   return async (call) => {
+    const toolbox = new Toolbox(call, opts, 1500);
     let target = withQuery(url, `agent_id=${encodeURIComponent(agentId)}`);
     if (apiKey) {
       const res = await fetch(withQuery(signedUrlEndpoint, `agent_id=${encodeURIComponent(agentId)}`), {
@@ -889,23 +1007,47 @@ export function elevenlabsAgent(opts) {
     if (init) merge(first, init);
     const formats = { in: 'pcm_16000', out: 'pcm_16000' };
     let ready = false;
+    let agentLeft = false; // the agent closed its side; we only wait for its last words to play
+    const answer = async (tc) => {
+      const result = await toolbox.run(tc.tool_name, tc.parameters);
+      ws.send(
+        JSON.stringify({ type: 'client_tool_result', tool_call_id: tc.tool_call_id, result, is_error: result.startsWith('error:') }),
+      );
+    };
     ws.send(JSON.stringify(first));
     await run(
       ws,
       async () => {
         for await (const event of call) {
-          if (event.type === 'media' && event.payload && ready) {
+          if (event.type === 'media') {
+            if (!event.payload || !ready || agentLeft) continue;
             let chunk;
             if (formats.in === 'ulaw_8000') {
               chunk = call.codec === 'PCMU' ? event.audio : pcm16ToUlaw(g711ToPcm(call, event.audio));
             } else chunk = resamplePcm16(g711ToPcm(call, event.audio), 8000, formatRate(formats.in));
-            if (!ws.send(JSON.stringify({ user_audio_chunk: chunk.toString('base64') }))) return;
-          } else if (event.type === 'stop') return;
+            ws.send(JSON.stringify({ user_audio_chunk: chunk.toString('base64') }));
+            continue;
+          }
+          const result = toolbox.phoneEvent(event);
+          if (result === 'end') return;
+          if (result === 'transfer_failed') ws.send(JSON.stringify({ type: 'user_message', text: TRANSFER_FAILED }));
         }
       },
       async () => {
         while (true) {
-          const event = parse(await ws.recv());
+          let event;
+          try {
+            event = parse(await ws.recv());
+          } catch (e) {
+            if (!(e instanceof WebSocketClosed) || !ready || call.ended) throw e;
+            // The agent ended the conversation: hang up once its last words have played.
+            if (!toolbox.actions.includes('hang_up')) toolbox.actions.push('hang_up');
+            agentLeft = true;
+            toolbox.pending = 'hang_up';
+            toolbox.turnDone();
+            await sleep(15000);
+            throw e;
+          }
           if (!event) continue;
           if (event.type === 'conversation_initiation_metadata') {
             const meta = event.conversation_initiation_metadata_event || {};
@@ -915,6 +1057,7 @@ export function elevenlabsAgent(opts) {
           } else if (event.type === 'audio') {
             const payload = event.audio_event?.audio_base_64;
             if (payload) {
+              toolbox.heardAudio();
               if (formats.out === 'ulaw_8000') {
                 if (call.codec === 'PCMU') call.sendAudioBase64(payload);
                 else call.sendPcm16(ulawToPcm16(Buffer.from(payload, 'base64')));
@@ -922,9 +1065,17 @@ export function elevenlabsAgent(opts) {
             }
           } else if (event.type === 'interruption') call.clear();
           else if (event.type === 'ping') ws.send(JSON.stringify({ type: 'pong', event_id: event.ping_event?.event_id }));
+          else if (event.type === 'client_tool_call') {
+            const tc = event.client_tool_call || {};
+            if (toolbox.knows(tc.tool_name)) {
+              if (toolbox.isAction(tc.tool_name)) await answer(tc);
+              else detach(answer(tc));
+            }
+          }
           await onEvent?.(call, event);
         }
       },
+      () => toolbox.close(),
     );
   };
 }
@@ -932,9 +1083,11 @@ export function elevenlabsAgent(opts) {
 /**
  * Call handler: connect the caller to a Deepgram Voice Agent. Phone audio passes straight through.
  * `listen`, `think` and `speak` are the provider objects of the Settings message.
+ * `tools`, `hangup` and `transferTo` work as in `openaiRealtime`.
  * @param {{ apiKey: string, instructions: string, greeting?: string, listen?: object, think?: object,
  *   speak?: object, settings?: object, url?: string, keepAliveMs?: number,
- *   onEvent?: (call: Call, event: any) => any }} opts
+ *   onEvent?: (call: Call, event: any) => any, hangup?: boolean,
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[] }} opts
  */
 export function deepgramAgent(opts) {
   const { apiKey, instructions, greeting, listen, think, speak, settings, onEvent } = opts;
@@ -942,6 +1095,7 @@ export function deepgramAgent(opts) {
   const keepAliveMs = opts.keepAliveMs ?? 5000;
   return async (call) => {
     const encoding = call.codec === 'PCMA' ? 'alaw' : 'mulaw';
+    const toolbox = new Toolbox(call, opts);
     const ws = await connectWebSocket(url, { headers: { Authorization: `Token ${apiKey}` } });
     const config = {
       type: 'Settings',
@@ -956,23 +1110,34 @@ export function deepgramAgent(opts) {
       },
     };
     if (greeting) config.agent.greeting = greeting;
+    const specs = toolbox.specs;
+    if (specs.length) config.agent.think.functions = specs;
     if (settings) merge(config, settings);
     let ready = false;
+    const answer = async (fc) => {
+      const content = await toolbox.run(fc.name, fc.arguments);
+      ws.send(JSON.stringify({ type: 'FunctionCallResponse', id: fc.id, name: fc.name, content }));
+    };
     ws.send(JSON.stringify(config));
     const timer = setInterval(() => ws.send(JSON.stringify({ type: 'KeepAlive' })), keepAliveMs);
     await run(
       ws,
       async () => {
         for await (const event of call) {
-          if (event.type === 'media' && event.payload && ready) {
-            if (!ws.send(event.audio)) return;
-          } else if (event.type === 'stop') return;
+          if (event.type === 'media') {
+            if (event.payload && ready && !ws.send(event.audio)) return;
+            continue;
+          }
+          const result = toolbox.phoneEvent(event);
+          if (result === 'end') return;
+          if (result === 'transfer_failed') ws.send(JSON.stringify({ type: 'InjectUserMessage', content: TRANSFER_FAILED }));
         }
       },
       async () => {
         while (true) {
           const raw = await ws.recv();
           if (typeof raw !== 'string') {
+            toolbox.heardAudio();
             call.sendAudio(raw);
             continue;
           }
@@ -980,10 +1145,20 @@ export function deepgramAgent(opts) {
           if (!event) continue;
           if (event.type === 'SettingsApplied') ready = true;
           else if (event.type === 'UserStartedSpeaking') call.clear();
+          else if (event.type === 'FunctionCallRequest') {
+            for (const fc of event.functions || []) {
+              if (fc.client_side === false || !toolbox.knows(fc.name)) continue;
+              if (toolbox.isAction(fc.name)) await answer(fc);
+              else detach(answer(fc));
+            }
+          } else if (event.type === 'AgentAudioDone') toolbox.turnDone();
           await onEvent?.(call, event);
         }
       },
-      () => clearInterval(timer),
+      () => {
+        clearInterval(timer);
+        toolbox.close();
+      },
     );
   };
 }

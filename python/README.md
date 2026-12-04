@@ -143,7 +143,27 @@ MediaStreamServer(
 ).run()
 ```
 
-`openai_realtime` 은 모델이 통화를 스스로 끊을 수 있습니다(기본 켜짐, `hangup=False` 로 끔). 상대가 끊어 달라고 하거나 대화가 끝나면 작별 인사를 하고, 그 말이 다 재생된 뒤 끊습니다. `transfer_to=["01012345678"]` 을 주면 받는 전화에서 모델이 사람에게 통화를 넘길 수 있고, 아무도 받지 않으면 모델에게 돌아옵니다.
+### 도구, 끊기, 사람에게 넘기기
+
+네 처리기 모두 같은 인자를 받습니다.
+
+```python
+async def check_order(order_id: str) -> str:
+    """주문 상태를 확인한다."""
+    return "배송 완료"
+
+handler = openai_realtime(
+    api_key="...",
+    instructions="가게 상담원입니다.",
+    tools=[check_order],              # 내 함수를 모델이 부른다
+    transfer_to=["01012345678"],      # 받는 전화에서 사람에게 넘기기
+)
+```
+
+- `tools`: 함수 이름, 설명글(docstring), 인자 타입이 그대로 도구 정의가 됩니다. 돌려준 값은 모델에게 전달되고, 예외가 나면 그 내용을 모델이 듣습니다. 인자 이름을 `call` 로 두면 통화 객체를 받습니다. 이름이나 인자 형식을 직접 정하려면 `@tool(name=..., description=..., parameters=...)` 를 붙입니다.
+- 끊기: 모델이 통화를 스스로 끊습니다(기본 켜짐, `hangup=False` 로 끔). 작별 인사가 다 재생된 뒤 끊습니다.
+- `transfer_to`: 받는 전화에서 모델이 사람에게 통화를 넘깁니다. 아무도 받지 않으면 모델에게 돌아옵니다.
+- ElevenLabs 는 도구 정의를 ElevenLabs 화면의 에이전트(client tool)에 두고, 여기서는 같은 이름의 함수가 실행만 합니다. 에이전트가 대화를 스스로 끝내면 마지막 말이 재생된 뒤 끊습니다.
 
 각 처리기는 그 회사 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었습니다. 모델 이름과 세부 설정은 인자(`model`, `session`, `setup`, `init`, `settings`)로 바꾸고, `on_event(call, event)` 로 모델이 보내는 이벤트(대화 내용, 도구 호출)를 받습니다. 여기에 없는 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.
 
