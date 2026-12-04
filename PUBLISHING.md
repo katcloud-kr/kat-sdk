@@ -79,3 +79,10 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - `anthropic_chat` / `anthropicChat`: pipeline 의 글 모델로 Claude. Anthropic 공식 SDK 를 선택 의존성으로 쓴다(Python extra `katcloud[anthropic]`, Node 는 선택 peer 의존성 `@anthropic-ai/sdk`). 패키지가 없으면 쓸 때 설치 안내 오류가 난다. 나머지는 여전히 의존성 0.
 - 기본 모델 `claude-opus-5-5`, `effort` 기본 `low`(전화는 첫마디가 빨라야 해서). 도구를 부른 답은 Claude 가 쓴 그대로(생각 블록 포함) 보관했다가 다음 요청에 돌려준다. 거절(`refusal`)은 오류로 알리고, `max_tokens` 로 잘린 답의 도구 호출은 실행하지 않는다.
 - 시험: 가짜 클라이언트 단위 테스트(Python·Node). 실제 Claude 키 시험은 이 메모 작성 시점에 하지 않았다.
+
+## 0.10.0 (2026-12-05) 메모
+
+- 통화 기록: Python 은 표준 logging `katcloud.voice`, Node 는 `MediaStreamServer({ logger })` 또는 `KATCLOUD_DEBUG`. INFO 에 통화 시작·끝, 도구(ms·실패), 끊기·넘기기, 첫 응답 ms. 들은 말·한 말은 DEBUG 만.
+- OpenTelemetry: 선택 의존성(Python extra `katcloud[otel]`, Node 선택 peer `@opentelemetry/api`). 깔려 있으면 `katcloud.call` > `katcloud.turn` > `katcloud.tool` span. 전화번호·도구 인자·대화 내용은 span 에 넣지 않는다. 처리기는 통화 span 을 현재 span 으로 두고 돈다.
+- 코드: `katcloud/_voice_trace.py`, `node/voice-trace.js`. 도구 기록은 Toolbox 에 있어서 네 음성 모델 연결과 pipeline 모두에 적용된다. 차례 span·첫 응답 시간은 pipeline 만.
+- 시험: 가짜 부품으로 로그·span 구조 확인(Python 은 OpenTelemetry 있을 때와 없을 때, Node 는 임시 폴더에 OpenTelemetry 를 깔아 확인). CI 는 Python 만 opentelemetry-sdk 를 깔아 span 까지 본다.

@@ -119,6 +119,12 @@ await new MediaStreamServer(handler, { port: 8765 }).start();
 - `onEvent(call, event)` 로 `transcript`(들은 말), `speech`(한 말), `tool_call`, `error` 를 받습니다.
 - `anthropicChat()`: 글 모델로 Claude 를 씁니다. 이 부품만 Anthropic 공식 패키지가 필요합니다: `npm install @anthropic-ai/sdk`. 키는 `apiKey` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-opus-5-5`, `effort`(기본 `'low'`)로 답하기 전에 생각하는 정도를 정합니다.
 
+### 통화 기록과 추적
+
+`new MediaStreamServer(handler, { logger: console })` 처럼 `logger`(console, pino 등)를 주거나 환경 변수 `KATCLOUD_DEBUG=1`(`info` 면 INFO 부터)을 켜면 통화 시작·끝, 도구 호출(걸린 시간·실패), 끊기·넘기기, 첫 응답까지 걸린 시간이 남습니다. 들은 말과 한 말은 debug 에만 나옵니다.
+
+`@opentelemetry/api` 가 깔려 있으면 통화마다 `katcloud.call` span 이 생기고, 그 안에 대화 차례(`katcloud.turn`)와 도구 실행(`katcloud.tool`) span 이 붙습니다. 내보내기는 내 프로그램의 OpenTelemetry 설정을 따릅니다. 전화번호, 도구 인자, 대화 내용은 span 에 넣지 않습니다.
+
 ## 0.2.0 에서 늘어난 것
 
 공개 API 의 경로를 거의 모두 메서드로 부를 수 있습니다. 메서드 하나가 API 경로 하나입니다.

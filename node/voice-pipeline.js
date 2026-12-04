@@ -332,20 +332,41 @@ export function pipeline(opts) {
       await onEvent?.(call, event);
     };
 
+    const trace = toolbox.trace;
+    const timing = { since: null, span: null };
+
     const speak = async (text, signal) => {
       if (!text.trim() || signal.aborted) return;
       await notify({ type: 'speech', text });
+      trace.debug(`saying ${JSON.stringify(text)}`);
       for await (const audio of tts.stream(text, call, signal)) {
         if (signal.aborted) return;
+        if (timing.since !== null) {
+          const ms = Date.now() - timing.since;
+          timing.since = null;
+          trace.event('first audio', { ms });
+          timing.span?.set('first_audio_ms', ms);
+        }
         toolbox.heardAudio();
         call.sendAudio(audio);
       }
     };
 
-    const respond = async (signal) => {
+    const respond = (signal) =>
+      trace.inSpan('katcloud.turn', {}, async (span) => {
+        timing.span = span;
+        try {
+          await answer(signal, span);
+        } finally {
+          timing.span = null;
+        }
+      });
+
+    const answer = async (signal, span) => {
       let said = '';
       try {
         for (let round = 0; round <= maxToolRounds; round++) {
+          span.set('model_requests', round + 1);
           let buffer = '';
           let toolCalls = [];
           said = '';
@@ -397,9 +418,15 @@ export function pipeline(opts) {
         }
         if (!signal.aborted) toolbox.turnDone();
       } catch (error) {
-        if (!signal.aborted) await notify({ type: 'error', error });
+        if (!signal.aborted) {
+          span.error(error);
+          trace.event('turn failed', { error: error?.message ?? String(error) }, 'warn');
+          await notify({ type: 'error', error });
+        }
       }
       if (signal.aborted) {
+        span.set('interrupted', true);
+        trace.debug('interrupted');
         _dropUnansweredToolCalls(history);
         if (said.trim()) history.push({ role: 'assistant', content: said.trim() }); // what the caller actually heard
       }
@@ -450,6 +477,8 @@ export function pipeline(opts) {
             call.clear();
           }
         } else if (kind === 'transcript' && value) {
+          trace.debug(`heard ${JSON.stringify(value)}`);
+          timing.since = Date.now();
           await notify({ type: 'transcript', text: value });
           await interrupt();
           history.push({ role: 'user', content: value });

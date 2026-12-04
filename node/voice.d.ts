@@ -101,6 +101,8 @@ export declare class MediaStreamServer {
       /** `{ key, cert }` to serve wss:// directly. */
       tls?: Record<string, any>;
       onError?: (error: any) => void;
+      /** Where to log calls, tools, hang-ups (console, pino, ...). Unset: KATCLOUD_DEBUG=1 prints to stderr. */
+      logger?: { debug?: (message: string) => void; info?: (message: string) => void; warn?: (message: string) => void } | null;
     },
   );
   start(): Promise<this>;
