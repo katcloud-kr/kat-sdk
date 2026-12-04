@@ -165,6 +165,29 @@ handler = openai_realtime(
 - `transfer_to`: 받는 전화에서 모델이 사람에게 통화를 넘깁니다. 아무도 받지 않으면 모델에게 돌아옵니다.
 - ElevenLabs 는 도구 정의를 ElevenLabs 화면의 에이전트(client tool)에 두고, 여기서는 같은 이름의 함수가 실행만 합니다. 에이전트가 대화를 스스로 끝내면 마지막 말이 재생된 뒤 끊습니다.
 
+### 음성 인식 + 글 모델 + 음성 합성으로 조립하기
+
+음성 모델 하나에 맡기는 대신 세 부분을 골라 조립할 수 있습니다. 모델이 쓴 글이 그대로 읽히므로 인사말이나 고지 문구를 글자 그대로 말하게 할 수 있고, 글 모델은 OpenAI 호환 주소를 가진 곳이면 어디든 쓸 수 있습니다.
+
+```python
+from katcloud.voice import MediaStreamServer, pipeline, openai_stt, openai_chat, openai_tts
+
+handler = pipeline(
+    stt=openai_stt(api_key=KEY),                       # 또는 deepgram_stt(api_key=...)
+    llm=openai_chat(api_key=KEY, model="gpt-4o-mini"), # base_url 로 다른 회사 지정
+    tts=openai_tts(api_key=KEY, voice="alloy"),        # 또는 elevenlabs_tts(api_key=..., voice_id=...)
+    instructions="가게 상담원입니다. 한 문장씩 짧게 답합니다.",
+    greeting="안녕하세요, 가게입니다.",                 # 글자 그대로 읽습니다
+    tools=[check_order],
+)
+MediaStreamServer(handler, port=8765).run()
+```
+
+- 상대가 말을 시작하면 하던 말을 멈추고(끼어들기) 새로 들은 말에 답합니다.
+- `tools`, 끊기(`hangup`), `transfer_to` 는 위와 같습니다. 끊거나 넘길 때 할 말은 모델이 도구 인자로 넘기고, 그 말이 다 재생된 뒤 실행합니다.
+- `on_event(call, event)` 로 `transcript`(들은 말), `speech`(한 말), `tool_call`, `error` 를 받습니다. 모델·합성 요청이 실패해도 통화는 이어집니다.
+- `openai_chat(base_url=...)`: Groq, DeepSeek, Together, Fireworks, Mistral, xAI, Ollama 처럼 `/chat/completions` 가 호환되는 곳.
+
 각 처리기는 그 회사 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었습니다. 모델 이름과 세부 설정은 인자(`model`, `session`, `setup`, `init`, `settings`)로 바꾸고, `on_event(call, event)` 로 모델이 보내는 이벤트(대화 내용, 도구 호출)를 받습니다. 여기에 없는 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.
 
 ## 웹훅 서명 검증

@@ -1162,3 +1162,15 @@ export function deepgramAgent(opts) {
     );
   };
 }
+
+// Internals shared with voice-pipeline.js.
+export { Toolbox as _Toolbox, TRANSFER_FAILED as _TRANSFER_FAILED };
+export {
+  VoiceServiceError,
+  deepgramStt,
+  elevenlabsTts,
+  openaiChat,
+  openaiStt,
+  openaiTts,
+  pipeline,
+} from './voice-pipeline.js';

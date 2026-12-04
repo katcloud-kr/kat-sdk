@@ -188,3 +188,102 @@ export declare function deepgramAgent(opts: {
   /** Your own functions the model may call. The handler's return value goes back to the model. */
   tools?: VoiceTool[];
 }): CallHandler;
+
+// ---- Assembled agents: speech-to-text + text model + text-to-speech
+
+/** A speech or model service answered with an error. */
+export declare class VoiceServiceError extends Error {
+  status: number;
+  body: string;
+}
+
+/** Speech-to-text part of a pipeline. */
+export interface SpeechToText {
+  connect(call: Call): Promise<{
+    send(audio: Buffer): any;
+    events(): AsyncIterable<['speech_started'] | ['transcript', string]>;
+    close(): any;
+  }>;
+}
+
+/** Text model part of a pipeline. Messages use the OpenAI chat format. */
+export interface TextModel {
+  stream(
+    messages: Record<string, any>[],
+    tools: { name: string; description: string; parameters: Record<string, any> }[],
+    signal: AbortSignal,
+  ): AsyncIterable<['text', string] | ['tool_calls', { id: string; name: string; arguments: string }[]]>;
+}
+
+/** Text-to-speech part of a pipeline. Yields G.711 audio in the call's codec. */
+export interface TextToSpeech {
+  stream(text: string, call: Call, signal: AbortSignal): AsyncIterable<Buffer>;
+}
+
+export declare function openaiStt(opts: {
+  apiKey: string;
+  model?: string;
+  /** Default 'ko'. Pass null to let the service detect it. */
+  language?: string | null;
+  /** Silence that ends the caller's turn. Default 500. */
+  silenceMs?: number;
+  session?: Record<string, any>;
+  url?: string;
+}): SpeechToText;
+
+export declare function deepgramStt(opts: {
+  apiKey: string;
+  model?: string;
+  language?: string | null;
+  silenceMs?: number;
+  params?: Record<string, any>;
+  url?: string;
+}): SpeechToText;
+
+/** Any service with an OpenAI-compatible `/chat/completions` endpoint; `baseUrl` selects it. */
+export declare function openaiChat(opts: {
+  apiKey: string;
+  model?: string;
+  baseUrl?: string;
+  options?: Record<string, any>;
+  headers?: Record<string, string>;
+}): TextModel;
+
+export declare function openaiTts(opts: {
+  apiKey: string;
+  model?: string;
+  voice?: string;
+  instructions?: string;
+  baseUrl?: string;
+}): TextToSpeech;
+
+export declare function elevenlabsTts(opts: {
+  apiKey: string;
+  voiceId: string;
+  model?: string;
+  options?: Record<string, any>;
+  baseUrl?: string;
+}): TextToSpeech;
+
+export type PipelineEvent =
+  | { type: 'transcript'; text: string }
+  | { type: 'speech'; text: string }
+  | { type: 'tool_call'; name: string; arguments: string }
+  | { type: 'error'; error: any };
+
+/**
+ * Call handler assembled from speech-to-text, a text model and text-to-speech. The greeting and every
+ * reply are spoken word for word; the caller can interrupt.
+ */
+export declare function pipeline(opts: {
+  stt: SpeechToText;
+  llm: TextModel;
+  tts: TextToSpeech;
+  instructions: string;
+  greeting?: string;
+  tools?: VoiceTool[];
+  hangup?: boolean;
+  transferTo?: TransferTarget[];
+  onEvent?: (call: Call, event: PipelineEvent) => any;
+  maxToolRounds?: number;
+}): CallHandler;

@@ -82,6 +82,28 @@ const handler = openaiRealtime({
 - `transferTo`: 받는 전화에서 모델이 사람에게 통화를 넘깁니다. 아무도 받지 않으면 모델에게 돌아옵니다.
 - ElevenLabs 는 도구 정의를 ElevenLabs 화면의 에이전트(client tool)에 두고, 여기서는 같은 이름의 `handler` 가 실행만 합니다.
 
+### 음성 인식 + 글 모델 + 음성 합성으로 조립하기
+
+음성 모델 하나에 맡기는 대신 세 부분을 골라 조립할 수 있습니다. 모델이 쓴 글이 그대로 읽히므로 인사말이나 고지 문구를 글자 그대로 말하게 할 수 있고, 글 모델은 OpenAI 호환 주소를 가진 곳이면 어디든 쓸 수 있습니다.
+
+```js
+import { MediaStreamServer, pipeline, openaiStt, openaiChat, openaiTts } from '@katcloud/sdk/voice';
+
+const handler = pipeline({
+  stt: openaiStt({ apiKey }),                       // 또는 deepgramStt({ apiKey })
+  llm: openaiChat({ apiKey, model: 'gpt-4o-mini' }), // baseUrl 로 다른 회사 지정
+  tts: openaiTts({ apiKey, voice: 'alloy' }),        // 또는 elevenlabsTts({ apiKey, voiceId })
+  instructions: '가게 상담원입니다. 한 문장씩 짧게 답합니다.',
+  greeting: '안녕하세요, 가게입니다.',               // 글자 그대로 읽습니다
+  tools: [checkOrder],
+});
+await new MediaStreamServer(handler, { port: 8765 }).start();
+```
+
+- 상대가 말을 시작하면 하던 말을 멈추고(끼어들기) 새로 들은 말에 답합니다.
+- `tools`, 끊기(`hangup`), `transferTo` 는 위와 같습니다. 끊거나 넘길 때 할 말은 모델이 도구 인자로 넘기고, 그 말이 다 재생된 뒤 실행합니다.
+- `onEvent(call, event)` 로 `transcript`(들은 말), `speech`(한 말), `tool_call`, `error` 를 받습니다.
+
 ## 0.2.0 에서 늘어난 것
 
 공개 API 의 경로를 거의 모두 메서드로 부를 수 있습니다. 메서드 하나가 API 경로 하나입니다.

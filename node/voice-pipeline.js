@@ -1,0 +1,473 @@
+// A voice agent assembled from three parts: speech-to-text, a text model, text-to-speech.
+// Import these from '@katcloud/sdk/voice'.
+//
+// Unlike the speech-to-speech handlers, the words that are spoken are exactly the text the model wrote,
+// so a greeting or a legal notice is read as written, and any text model with an OpenAI-compatible chat
+// endpoint can be used.
+import {
+  WebSocketClosed,
+  connectWebSocket,
+  pcm16ToAlaw,
+  pcm16ToUlaw,
+  resamplePcm16,
+  _Toolbox as Toolbox,
+  _TRANSFER_FAILED as TRANSFER_FAILED,
+} from './voice.js';
+
+/** A speech or model service answered with an error. */
+export class VoiceServiceError extends Error {
+  constructor(status, body) {
+    super(`HTTP ${status}: ${String(body).slice(0, 300)}`);
+    this.name = 'VoiceServiceError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+const withQuery = (url, query) => `${url}${url.includes('?') ? '&' : '?'}${query}`;
+const trimSlash = (url) => url.replace(/\/+$/, '');
+
+function merge(base, extra) {
+  for (const [k, v] of Object.entries(extra)) {
+    if (v && typeof v === 'object' && !Array.isArray(v) && base[k] && typeof base[k] === 'object') merge(base[k], v);
+    else base[k] = v;
+  }
+  return base;
+}
+
+/** POST JSON and yield the response body as it arrives. */
+async function* postStream(url, headers, body, signal) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!res.ok) throw new VoiceServiceError(res.status, await res.text());
+  for await (const chunk of res.body) yield Buffer.from(chunk);
+}
+
+/** The `data:` payloads of a server-sent event stream. */
+async function* sse(chunks) {
+  let buffer = '';
+  const decoder = new TextDecoder();
+  for await (const chunk of chunks) {
+    buffer += decoder.decode(chunk, { stream: true });
+    let at;
+    while ((at = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, at).trim();
+      buffer = buffer.slice(at + 1);
+      if (line.startsWith('data:')) yield line.slice(5).trim();
+    }
+  }
+}
+
+// ---------------------------------------------------------------- speech-to-text
+// connect(call) -> { send(audio), events(): async iterable of ['speech_started'] | ['transcript', text], close() }
+
+/**
+ * Speech-to-text with OpenAI's streaming transcription. Phone audio is sent as it is (G.711).
+ * @param {{ apiKey: string, model?: string, language?: string | null, silenceMs?: number, session?: object, url?: string }} opts
+ */
+export function openaiStt(opts) {
+  const { apiKey, model = 'gpt-4o-mini-transcribe', silenceMs = 500, session } = opts;
+  const language = opts.language === undefined ? 'ko' : opts.language;
+  const url = opts.url ?? 'wss://api.openai.com/v1/realtime';
+  return {
+    async connect(call) {
+      const ws = await connectWebSocket(withQuery(url, 'intent=transcription'), { headers: { Authorization: `Bearer ${apiKey}` } });
+      const transcription = { model };
+      if (language) transcription.language = language;
+      const config = {
+        type: 'transcription',
+        audio: {
+          input: {
+            format: { type: call.codec === 'PCMA' ? 'audio/pcma' : 'audio/pcmu' },
+            transcription,
+            turn_detection: { type: 'server_vad', silence_duration_ms: silenceMs },
+          },
+        },
+      };
+      if (session) merge(config, session);
+      ws.send(JSON.stringify({ type: 'session.update', session: config }));
+      return {
+        send: (audio) => ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: audio.toString('base64') })),
+        async *events() {
+          while (true) {
+            let event;
+            try {
+              event = JSON.parse(await ws.recv());
+            } catch (e) {
+              if (e instanceof SyntaxError) continue;
+              throw e;
+            }
+            if (event.type === 'input_audio_buffer.speech_started') yield ['speech_started'];
+            else if (event.type === 'conversation.item.input_audio_transcription.completed') {
+              yield ['transcript', (event.transcript || '').trim()];
+            } else if (event.type === 'error') throw new VoiceServiceError(0, JSON.stringify(event.error));
+          }
+        },
+        close: () => ws.close(1000),
+      };
+    },
+  };
+}
+
+/**
+ * Speech-to-text with Deepgram's streaming API. Phone audio is sent as it is (G.711).
+ * @param {{ apiKey: string, model?: string, language?: string | null, silenceMs?: number, params?: object, url?: string }} opts
+ */
+export function deepgramStt(opts) {
+  const { apiKey, model = 'nova-3', silenceMs = 500, params } = opts;
+  const language = opts.language === undefined ? 'ko' : opts.language;
+  const url = opts.url ?? 'wss://api.deepgram.com/v1/listen';
+  return {
+    async connect(call) {
+      const query = {
+        model,
+        encoding: call.codec === 'PCMA' ? 'alaw' : 'mulaw',
+        sample_rate: 8000,
+        channels: 1,
+        interim_results: 'true',
+        vad_events: 'true',
+        endpointing: silenceMs,
+        utterance_end_ms: Math.max(1000, silenceMs),
+        smart_format: 'true',
+      };
+      if (language) query.language = language;
+      Object.assign(query, params);
+      const ws = await connectWebSocket(withQuery(url, new URLSearchParams(query).toString()), {
+        headers: { Authorization: `Token ${apiKey}` },
+      });
+      let parts = [];
+      return {
+        send: (audio) => ws.send(audio),
+        async *events() {
+          while (true) {
+            const raw = await ws.recv();
+            if (typeof raw !== 'string') continue;
+            let event;
+            try {
+              event = JSON.parse(raw);
+            } catch {
+              continue;
+            }
+            if (event.type === 'SpeechStarted') yield ['speech_started'];
+            else if (event.type === 'Results') {
+              const text = (event.channel?.alternatives?.[0]?.transcript || '').trim();
+              if (text && event.is_final) parts.push(text);
+              if (event.speech_final && parts.length) {
+                const whole = parts.join(' ');
+                parts = [];
+                yield ['transcript', whole];
+              }
+            } else if (event.type === 'UtteranceEnd' && parts.length) {
+              const whole = parts.join(' ');
+              parts = [];
+              yield ['transcript', whole];
+            }
+          }
+        },
+        close() {
+          ws.send(JSON.stringify({ type: 'CloseStream' }));
+          ws.close(1000);
+        },
+      };
+    },
+  };
+}
+
+// ---------------------------------------------------------------- text model
+// stream(messages, tools, signal): async iterable of ['text', string] | ['tool_calls', [{ id, name, arguments }]]
+
+/**
+ * A text model behind an OpenAI-compatible `/chat/completions` endpoint. `baseUrl` selects the service:
+ * OpenAI by default, or any provider with a compatible endpoint (Groq, DeepSeek, Together, Fireworks,
+ * Mistral, xAI, Ollama, ...). `options` is merged into the request (temperature, ...).
+ * @param {{ apiKey: string, model?: string, baseUrl?: string, options?: object, headers?: object }} opts
+ */
+export function openaiChat(opts) {
+  const { apiKey, model = 'gpt-4o-mini', options, headers } = opts;
+  const baseUrl = trimSlash(opts.baseUrl ?? 'https://api.openai.com/v1');
+  return {
+    async *stream(messages, tools, signal) {
+      const body = { model, messages, stream: true };
+      if (tools.length) body.tools = tools.map((t) => ({ type: 'function', function: t }));
+      Object.assign(body, options);
+      const calls = new Map();
+      const chunks = postStream(`${baseUrl}/chat/completions`, { Authorization: `Bearer ${apiKey}`, ...headers }, body, signal);
+      for await (const data of sse(chunks)) {
+        if (data === '[DONE]') break;
+        let delta;
+        try {
+          delta = JSON.parse(data).choices?.[0]?.delta ?? {};
+        } catch {
+          continue;
+        }
+        if (delta.content) yield ['text', delta.content];
+        for (const tc of delta.tool_calls ?? []) {
+          const index = tc.index ?? 0;
+          if (!calls.has(index)) calls.set(index, { id: '', name: '', arguments: '' });
+          const slot = calls.get(index);
+          slot.id = tc.id || slot.id;
+          slot.name += tc.function?.name ?? '';
+          slot.arguments += tc.function?.arguments ?? '';
+        }
+      }
+      if (calls.size) yield ['tool_calls', [...calls.keys()].sort((a, b) => a - b).map((i) => calls.get(i))];
+    },
+  };
+}
+
+// ---------------------------------------------------------------- text-to-speech
+// stream(text, call, signal): async iterable of G.711 buffers in the call's codec
+
+/**
+ * Text-to-speech with OpenAI. The 24 kHz speech is converted to the call's codec.
+ * @param {{ apiKey: string, model?: string, voice?: string, instructions?: string, baseUrl?: string }} opts
+ */
+export function openaiTts(opts) {
+  const { apiKey, model = 'gpt-4o-mini-tts', voice = 'alloy', instructions } = opts;
+  const baseUrl = trimSlash(opts.baseUrl ?? 'https://api.openai.com/v1');
+  return {
+    async *stream(text, call, signal) {
+      const body = { model, voice, input: text, response_format: 'pcm' };
+      if (instructions) body.instructions = instructions;
+      const encode = call.codec === 'PCMA' ? pcm16ToAlaw : pcm16ToUlaw;
+      let rest = Buffer.alloc(0);
+      for await (const chunk of postStream(`${baseUrl}/audio/speech`, { Authorization: `Bearer ${apiKey}` }, body, signal)) {
+        rest = Buffer.concat([rest, chunk]);
+        const usable = rest.length - (rest.length % 6); // whole groups of three 16-bit samples: 24 kHz -> 8 kHz
+        if (usable) {
+          yield encode(resamplePcm16(rest.subarray(0, usable), 24000, 8000));
+          rest = rest.subarray(usable);
+        }
+      }
+    },
+  };
+}
+
+/**
+ * Text-to-speech with ElevenLabs. Speech arrives as G.711 at 8 kHz, with no conversion.
+ * @param {{ apiKey: string, voiceId: string, model?: string, options?: object, baseUrl?: string }} opts
+ */
+export function elevenlabsTts(opts) {
+  const { apiKey, voiceId, model = 'eleven_flash_v2_5', options } = opts;
+  const baseUrl = trimSlash(opts.baseUrl ?? 'https://api.elevenlabs.io/v1/text-to-speech');
+  return {
+    async *stream(text, call, signal) {
+      const fmt = call.codec === 'PCMA' ? 'alaw_8000' : 'ulaw_8000';
+      const url = `${baseUrl}/${encodeURIComponent(voiceId)}/stream?output_format=${fmt}`;
+      yield* postStream(url, { 'xi-api-key': apiKey }, { text, model_id: model, ...options }, signal);
+    },
+  };
+}
+
+// ---------------------------------------------------------------- the pipeline
+
+const SENTENCE_END = /[.!?]+["')\]]*\s+|[。！？]+|\n+/g;
+
+/** Cut the first complete sentence off `text` (null while there is none yet). */
+export function _splitSentence(text, minimum = 12) {
+  SENTENCE_END.lastIndex = 0;
+  let match;
+  while ((match = SENTENCE_END.exec(text))) {
+    const end = match.index + match[0].length;
+    if (end >= minimum) return [text.slice(0, end).trim(), text.slice(end)];
+  }
+  return [null, text];
+}
+
+const spoken = (name, description, what) => ({
+  name,
+  description,
+  parameters: { type: 'object', properties: { message: { type: 'string', description: what } }, required: ['message'] },
+});
+// Text models rarely put words and a tool call in one reply, so the last words travel inside the tool call.
+const ACTION_SPECS = {
+  hang_up: spoken(
+    'hang_up',
+    'End the phone call. Use it when the caller asks to hang up or the conversation is finished. ' +
+      'The call stays open until you call this.',
+    'A short goodbye, spoken to the caller before the call ends.',
+  ),
+  transfer_call: spoken(
+    'transfer_call',
+    'Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help.',
+    'What to tell the caller before connecting them, for example that you are putting them through.',
+  ),
+};
+
+/** After an interruption: a reply whose tool calls did not all get results must not stay in the history. */
+export function _dropUnansweredToolCalls(history) {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const message = history[i];
+    if (message.role === 'tool') continue;
+    const wanted = (message.tool_calls ?? []).map((tc) => tc.id);
+    const got = new Set(history.slice(i + 1).map((m) => m.tool_call_id));
+    if (wanted.length && !wanted.every((id) => got.has(id))) history.length = i;
+    return;
+  }
+}
+
+/**
+ * Call handler assembled from speech-to-text, a text model and text-to-speech.
+ *
+ * `greeting` is spoken word for word. The caller can interrupt: speech stops and the model answers what was
+ * said. `tools`, `hangup` and `transferTo` work as in `openaiRealtime`. `onEvent(call, event)` receives
+ * `{ type: 'transcript' | 'speech' | 'tool_call' | 'error', ... }`.
+ * @param {{ stt: object, llm: object, tts: object, instructions: string, greeting?: string, tools?: object[],
+ *   hangup?: boolean, transferTo?: Array<string | { number: string, timeoutSec?: number }>,
+ *   onEvent?: (call: any, event: any) => any, maxToolRounds?: number }} opts
+ */
+export function pipeline(opts) {
+  const { stt, llm, tts, instructions, greeting, onEvent, maxToolRounds = 5 } = opts;
+  return async (call) => {
+    const toolbox = new Toolbox(call, opts);
+    const specs = toolbox.specs.map((spec) => (toolbox.isAction(spec.name) ? ACTION_SPECS[spec.name] : spec));
+    const history = [{ role: 'system', content: instructions }];
+    const session = await stt.connect(call);
+    let current = null; // { abort: AbortController, done: Promise }
+    const notify = async (event) => {
+      await onEvent?.(call, event);
+    };
+
+    const speak = async (text, signal) => {
+      if (!text.trim() || signal.aborted) return;
+      await notify({ type: 'speech', text });
+      for await (const audio of tts.stream(text, call, signal)) {
+        if (signal.aborted) return;
+        toolbox.heardAudio();
+        call.sendAudio(audio);
+      }
+    };
+
+    const respond = async (signal) => {
+      let said = '';
+      try {
+        for (let round = 0; round <= maxToolRounds; round++) {
+          let buffer = '';
+          let toolCalls = [];
+          said = '';
+          for await (const [kind, value] of llm.stream(history, specs, signal)) {
+            if (signal.aborted) break;
+            if (kind === 'text') {
+              buffer += value;
+              while (true) {
+                const [sentence, rest] = _splitSentence(buffer);
+                if (sentence === null) break;
+                buffer = rest;
+                await speak(sentence, signal);
+                said += sentence + ' ';
+              }
+            } else if (kind === 'tool_calls') toolCalls = value;
+          }
+          if (signal.aborted) break;
+          if (buffer.trim()) {
+            await speak(buffer.trim(), signal);
+            said += buffer.trim();
+          }
+          if (signal.aborted) break;
+          const message = { role: 'assistant', content: said.trim() || null };
+          if (toolCalls.length) {
+            message.tool_calls = toolCalls.map((tc) => ({
+              id: tc.id,
+              type: 'function',
+              function: { name: tc.name, arguments: tc.arguments || '{}' },
+            }));
+          }
+          history.push(message);
+          const spoke = Boolean(said.trim());
+          said = '';
+          if (!toolCalls.length) break;
+          for (const tc of toolCalls) {
+            await notify({ type: 'tool_call', name: tc.name, arguments: tc.arguments });
+            if (toolbox.isAction(tc.name) && !spoke) {
+              let last = '';
+              try {
+                last = String(JSON.parse(tc.arguments || '{}').message || '');
+              } catch {}
+              await speak(last, signal);
+            }
+            const output = await toolbox.run(tc.name, tc.arguments);
+            history.push({ role: 'tool', tool_call_id: tc.id, content: output });
+            if (signal.aborted) break;
+          }
+          if (signal.aborted || toolbox.pending) break; // hanging up or transferring: nothing more to say
+        }
+        if (!signal.aborted) toolbox.turnDone();
+      } catch (error) {
+        if (!signal.aborted) await notify({ type: 'error', error });
+      }
+      if (signal.aborted) {
+        _dropUnansweredToolCalls(history);
+        if (said.trim()) history.push({ role: 'assistant', content: said.trim() }); // what the caller actually heard
+      }
+    };
+
+    const greet = async (signal) => {
+      try {
+        await speak(greeting, signal);
+      } catch (error) {
+        if (!signal.aborted) await notify({ type: 'error', error });
+      }
+      history.push({ role: 'assistant', content: greeting });
+    };
+
+    const interrupt = async () => {
+      const running = current;
+      current = null;
+      if (running) {
+        running.abort.abort();
+        await running.done;
+      }
+    };
+    const start = (fn) => {
+      const abort = new AbortController();
+      current = { abort, done: fn(abort.signal).catch(() => {}) };
+    };
+
+    const phoneToStt = async () => {
+      for await (const event of call) {
+        if (event.type === 'media') {
+          if (event.payload) session.send(event.audio);
+          continue;
+        }
+        const result = toolbox.phoneEvent(event);
+        if (result === 'end') return;
+        if (result === 'transfer_failed') {
+          await interrupt();
+          history.push({ role: 'user', content: TRANSFER_FAILED });
+          start(respond);
+        }
+      }
+    };
+    const sttToModel = async () => {
+      for await (const [kind, value] of session.events()) {
+        if (kind === 'speech_started') {
+          if (toolbox.pending === null) {
+            await interrupt(); // the caller talks over us: stop speaking
+            call.clear();
+          }
+        } else if (kind === 'transcript' && value) {
+          await notify({ type: 'transcript', text: value });
+          await interrupt();
+          history.push({ role: 'user', content: value });
+          start(respond);
+        }
+      }
+    };
+
+    if (greeting) start(greet);
+    const swallow = (e) => {
+      if (!(e instanceof WebSocketClosed)) throw e;
+    };
+    try {
+      await Promise.race([phoneToStt().catch(swallow), sttToModel().catch(swallow)]);
+    } finally {
+      await interrupt();
+      toolbox.close();
+      session.close();
+    }
+  };
+}

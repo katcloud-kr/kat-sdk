@@ -1,0 +1,608 @@
+"""A voice agent assembled from three parts: speech-to-text, a text model, text-to-speech.
+
+Imported by :mod:`katcloud.voice`; use the names from there.
+
+Unlike the speech-to-speech handlers, the words that are spoken are exactly the
+text the model wrote, so a greeting or a legal notice is read as written, and
+any text model with an OpenAI-compatible chat endpoint can be used.
+"""
+
+import asyncio
+import json
+import re
+import ssl as _ssl
+import urllib.parse
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
+
+from . import _ws
+from ._voice_tools import TRANSFER_FAILED, Toolbox
+
+OPENAI_API_URL = "https://api.openai.com/v1"
+OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
+DEEPGRAM_LISTEN_URL = "wss://api.deepgram.com/v1/listen"
+ELEVENLABS_TTS_URL = "https://api.elevenlabs.io/v1/text-to-speech"
+
+
+class VoiceServiceError(Exception):
+    """A speech or model service answered with an error."""
+
+    def __init__(self, status: int, body: str) -> None:
+        super().__init__("HTTP %d: %s" % (status, body[:300]))
+        self.status = status
+        self.body = body
+
+
+# ---------------------------------------------------------------- streaming HTTP (no dependencies)
+
+
+async def http_stream(
+    method: str,
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
+    ssl: Any = None,
+    timeout: float = 30.0,
+) -> AsyncIterator[bytes]:
+    """Send one HTTP/1.1 request and yield the response body as it arrives."""
+    parts = urllib.parse.urlsplit(url)
+    secure = parts.scheme == "https"
+    port = parts.port or (443 if secure else 80)
+    context = (ssl or _ssl.create_default_context()) if secure else None
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(parts.hostname, port, ssl=context), timeout)
+    try:
+        path = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+        host = parts.hostname + ("" if parts.port is None else ":%d" % parts.port)
+        lines = ["%s %s HTTP/1.1" % (method, path), "Host: " + host, "Connection: close", "Accept-Encoding: identity"]
+        lines += ["%s: %s" % item for item in (headers or {}).items()]
+        if body is not None:
+            lines.append("Content-Length: %d" % len(body))
+        writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + (body or b""))
+        await writer.drain()
+        head = (await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)).decode("latin-1").split("\r\n")
+        status = int(head[0].split(" ", 2)[1])
+        fields = {}
+        for line in head[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                fields[key.strip().lower()] = value.strip()
+
+        async def chunks() -> AsyncIterator[bytes]:
+            if "chunked" in fields.get("transfer-encoding", "").lower():
+                while True:
+                    size = int((await reader.readline()).split(b";")[0].strip() or b"0", 16)
+                    if size == 0:
+                        return
+                    yield await reader.readexactly(size)
+                    await reader.readexactly(2)
+            elif "content-length" in fields:
+                left = int(fields["content-length"])
+                while left > 0:
+                    data = await reader.read(min(left, 16384))
+                    if not data:
+                        return
+                    left -= len(data)
+                    yield data
+            else:
+                while True:
+                    data = await reader.read(16384)
+                    if not data:
+                        return
+                    yield data
+
+        if status >= 400:
+            text = b""
+            async for data in chunks():
+                text += data
+                if len(text) > 4000:
+                    break
+            raise VoiceServiceError(status, text.decode("utf-8", "replace"))
+        async for data in chunks():
+            yield data
+    finally:
+        writer.close()
+
+
+async def sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
+    """The ``data:`` payloads of a server-sent event stream."""
+    buffer = b""
+    async for data in chunks:
+        buffer += data
+        while b"\n" in buffer:
+            line, buffer = buffer.split(b"\n", 1)
+            line = line.strip()
+            if line.startswith(b"data:"):
+                yield line[5:].strip().decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------- speech-to-text
+
+
+class _SttSession:
+    """Yields ``("speech_started", None)`` and ``("transcript", text)``."""
+
+    def __init__(self, ws: "_ws.WebSocket") -> None:
+        self.ws = ws
+
+    async def send(self, audio: bytes) -> None:
+        raise NotImplementedError
+
+    def __aiter__(self) -> AsyncIterator[Tuple[str, Any]]:
+        return self.events()
+
+    async def events(self) -> AsyncIterator[Tuple[str, Any]]:
+        raise NotImplementedError
+        yield  # pragma: no cover
+
+    async def close(self) -> None:
+        await self.ws.close(1000)
+
+
+class _OpenAISttSession(_SttSession):
+    async def send(self, audio: bytes) -> None:
+        import base64
+
+        await self.ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(audio).decode("ascii")}))
+
+    async def events(self) -> AsyncIterator[Tuple[str, Any]]:
+        while True:
+            try:
+                event = json.loads(await self.ws.recv())
+            except ValueError:
+                continue
+            kind = event.get("type")
+            if kind == "input_audio_buffer.speech_started":
+                yield "speech_started", None
+            elif kind == "conversation.item.input_audio_transcription.completed":
+                yield "transcript", (event.get("transcript") or "").strip()
+            elif kind == "error":
+                raise VoiceServiceError(0, json.dumps(event.get("error"), ensure_ascii=False))
+
+
+class _Stt:
+    def __init__(self, connect: Callable[[Any], Awaitable[_SttSession]]) -> None:
+        self.connect = connect
+
+
+def openai_stt(
+    *,
+    api_key: str,
+    model: str = "gpt-4o-mini-transcribe",
+    language: Optional[str] = "ko",
+    silence_ms: int = 500,
+    session: Optional[Dict[str, Any]] = None,
+    url: str = OPENAI_REALTIME_URL,
+    ssl: Any = None,
+) -> _Stt:
+    """Speech-to-text with OpenAI's streaming transcription. Phone audio is sent as it is (G.711)."""
+
+    async def connect(call: Any) -> _SttSession:
+        ws = await _ws.connect(
+            url + ("&" if "?" in url else "?") + "intent=transcription",
+            headers={"Authorization": "Bearer " + api_key},
+            ssl=ssl,
+        )
+        transcription: Dict[str, Any] = {"model": model}
+        if language:
+            transcription["language"] = language
+        config: Dict[str, Any] = {
+            "type": "transcription",
+            "audio": {
+                "input": {
+                    "format": {"type": "audio/pcma" if call.codec == "PCMA" else "audio/pcmu"},
+                    "transcription": transcription,
+                    "turn_detection": {"type": "server_vad", "silence_duration_ms": silence_ms},
+                }
+            },
+        }
+        if session:
+            _merge(config, session)
+        await ws.send(json.dumps({"type": "session.update", "session": config}))
+        return _OpenAISttSession(ws)
+
+    return _Stt(connect)
+
+
+class _DeepgramSttSession(_SttSession):
+    def __init__(self, ws: "_ws.WebSocket") -> None:
+        super().__init__(ws)
+        self.parts: List[str] = []
+
+    async def send(self, audio: bytes) -> None:
+        await self.ws.send(audio)
+
+    async def events(self) -> AsyncIterator[Tuple[str, Any]]:
+        while True:
+            raw = await self.ws.recv()
+            if not isinstance(raw, str):
+                continue
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                continue
+            kind = event.get("type")
+            if kind == "SpeechStarted":
+                yield "speech_started", None
+            elif kind == "Results":
+                text = (((event.get("channel") or {}).get("alternatives") or [{}])[0].get("transcript") or "").strip()
+                if text and event.get("is_final"):
+                    self.parts.append(text)
+                if event.get("speech_final") and self.parts:
+                    text, self.parts = " ".join(self.parts), []
+                    yield "transcript", text
+            elif kind == "UtteranceEnd" and self.parts:
+                text, self.parts = " ".join(self.parts), []
+                yield "transcript", text
+
+    async def close(self) -> None:
+        try:
+            await self.ws.send(json.dumps({"type": "CloseStream"}))
+        except _ws.WebSocketClosed:
+            pass
+        await self.ws.close(1000)
+
+
+def deepgram_stt(
+    *,
+    api_key: str,
+    model: str = "nova-3",
+    language: Optional[str] = "ko",
+    silence_ms: int = 500,
+    params: Optional[Dict[str, Any]] = None,
+    url: str = DEEPGRAM_LISTEN_URL,
+    ssl: Any = None,
+) -> _Stt:
+    """Speech-to-text with Deepgram's streaming API. Phone audio is sent as it is (G.711)."""
+
+    async def connect(call: Any) -> _SttSession:
+        query: Dict[str, Any] = {
+            "model": model,
+            "encoding": "alaw" if call.codec == "PCMA" else "mulaw",
+            "sample_rate": 8000,
+            "channels": 1,
+            "interim_results": "true",
+            "vad_events": "true",
+            "endpointing": silence_ms,
+            "utterance_end_ms": max(1000, silence_ms),
+            "smart_format": "true",
+        }
+        if language:
+            query["language"] = language
+        query.update(params or {})
+        target = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(query)
+        ws = await _ws.connect(target, headers={"Authorization": "Token " + api_key}, ssl=ssl)
+        return _DeepgramSttSession(ws)
+
+    return _Stt(connect)
+
+
+# ---------------------------------------------------------------- text model
+
+
+class _Llm:
+    def __init__(self, stream: Callable[[List[Dict[str, Any]], List[Dict[str, Any]]], AsyncIterator[Tuple[str, Any]]]) -> None:
+        self.stream = stream
+
+
+def openai_chat(
+    *,
+    api_key: str,
+    model: str = "gpt-4o-mini",
+    base_url: str = OPENAI_API_URL,
+    options: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    ssl: Any = None,
+) -> _Llm:
+    """A text model behind an OpenAI-compatible ``/chat/completions`` endpoint.
+
+    ``base_url`` selects the service: OpenAI by default, or any provider with a
+    compatible endpoint (Groq, DeepSeek, Together, Fireworks, Mistral, xAI,
+    Ollama, ...). ``options`` is merged into the request (temperature, ...).
+    """
+
+    async def stream(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> AsyncIterator[Tuple[str, Any]]:
+        body: Dict[str, Any] = {"model": model, "messages": messages, "stream": True}
+        if tools:
+            body["tools"] = [{"type": "function", "function": t} for t in tools]
+        body.update(options or {})
+        request_headers = {"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}
+        request_headers.update(headers or {})
+        calls: Dict[int, Dict[str, Any]] = {}
+        chunks = http_stream(
+            "POST", base_url.rstrip("/") + "/chat/completions", request_headers, json.dumps(body).encode("utf-8"), ssl=ssl
+        )
+        async for data in sse(chunks):
+            if data == "[DONE]":
+                break
+            try:
+                delta = (json.loads(data).get("choices") or [{}])[0].get("delta") or {}
+            except ValueError:
+                continue
+            if delta.get("content"):
+                yield "text", delta["content"]
+            for tc in delta.get("tool_calls") or []:
+                slot = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "arguments": ""})
+                fn = tc.get("function") or {}
+                slot["id"] = tc.get("id") or slot["id"]
+                slot["name"] += fn.get("name") or ""
+                slot["arguments"] += fn.get("arguments") or ""
+        if calls:
+            yield "tool_calls", [calls[i] for i in sorted(calls)]
+
+    return _Llm(stream)
+
+
+# ---------------------------------------------------------------- text-to-speech
+
+
+class _Tts:
+    def __init__(self, stream: Callable[[str, Any], AsyncIterator[bytes]]) -> None:
+        self.stream = stream  # yields G.711 in the call's codec
+
+
+def openai_tts(
+    *,
+    api_key: str,
+    model: str = "gpt-4o-mini-tts",
+    voice: str = "alloy",
+    instructions: Optional[str] = None,
+    base_url: str = OPENAI_API_URL,
+    ssl: Any = None,
+) -> _Tts:
+    """Text-to-speech with OpenAI. The 24 kHz speech is converted to the call's codec."""
+
+    async def stream(text: str, call: Any) -> AsyncIterator[bytes]:
+        from .voice import pcm16_to_alaw, pcm16_to_ulaw, resample_pcm16
+
+        body: Dict[str, Any] = {"model": model, "voice": voice, "input": text, "response_format": "pcm"}
+        if instructions:
+            body["instructions"] = instructions
+        headers = {"Authorization": "Bearer " + api_key, "Content-Type": "application/json"}
+        encode = pcm16_to_alaw if call.codec == "PCMA" else pcm16_to_ulaw
+        rest = b""
+        chunks = http_stream("POST", base_url.rstrip("/") + "/audio/speech", headers, json.dumps(body).encode("utf-8"), ssl=ssl)
+        async for data in chunks:
+            rest += data
+            usable = len(rest) - len(rest) % 6  # whole groups of three 16-bit samples: 24 kHz -> 8 kHz
+            if usable:
+                yield encode(resample_pcm16(rest[:usable], 24000, 8000))
+                rest = rest[usable:]
+
+    return _Tts(stream)
+
+
+def elevenlabs_tts(
+    *,
+    api_key: str,
+    voice_id: str,
+    model: str = "eleven_flash_v2_5",
+    options: Optional[Dict[str, Any]] = None,
+    base_url: str = ELEVENLABS_TTS_URL,
+    ssl: Any = None,
+) -> _Tts:
+    """Text-to-speech with ElevenLabs. Speech arrives as G.711 at 8 kHz, with no conversion."""
+
+    async def stream(text: str, call: Any) -> AsyncIterator[bytes]:
+        fmt = "alaw_8000" if call.codec == "PCMA" else "ulaw_8000"
+        body: Dict[str, Any] = {"text": text, "model_id": model}
+        body.update(options or {})
+        headers = {"xi-api-key": api_key, "Content-Type": "application/json"}
+        target = "%s/%s/stream?output_format=%s" % (base_url.rstrip("/"), urllib.parse.quote(voice_id, safe=""), fmt)
+        async for data in http_stream("POST", target, headers, json.dumps(body).encode("utf-8"), ssl=ssl):
+            yield data
+
+    return _Tts(stream)
+
+
+# ---------------------------------------------------------------- the pipeline
+
+_SENTENCE_END = re.compile(r"""[.!?]+["')\]]*\s+|[。！？]+|\n+""")
+
+
+def _split_sentence(text: str, minimum: int = 12) -> Tuple[Optional[str], str]:
+    """Cut the first complete sentence off ``text`` (None while there is none yet)."""
+    for match in _SENTENCE_END.finditer(text):
+        if match.end() >= minimum:
+            return text[: match.end()].strip(), text[match.end() :]
+    return None, text
+
+
+def _merge(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
+    for k, v in extra.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _merge(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
+def _spoken(name: str, description: str, what: str) -> Dict[str, Any]:
+    parameters = {"type": "object", "properties": {"message": {"type": "string", "description": what}}, "required": ["message"]}
+    return {"name": name, "description": description, "parameters": parameters}
+
+
+# Text models rarely put words and a tool call in one reply, so the last words travel inside the tool call.
+_ACTION_SPECS = {
+    "hang_up": _spoken(
+        "hang_up",
+        "End the phone call. Use it when the caller asks to hang up or the conversation is finished. "
+        "The call stays open until you call this.",
+        "A short goodbye, spoken to the caller before the call ends.",
+    ),
+    "transfer_call": _spoken(
+        "transfer_call",
+        "Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help.",
+        "What to tell the caller before connecting them, for example that you are putting them through.",
+    ),
+}
+
+
+def _drop_unanswered_tool_calls(history: List[Dict[str, Any]]) -> None:
+    """After an interruption: a reply whose tool calls did not all get results must not stay in the history."""
+    for index in range(len(history) - 1, -1, -1):
+        message = history[index]
+        if message.get("role") == "tool":
+            continue
+        wanted = {tc["id"] for tc in message.get("tool_calls") or []}
+        got = {m.get("tool_call_id") for m in history[index + 1 :]}
+        if wanted and not wanted <= got:
+            del history[index:]
+        return
+
+
+def pipeline(
+    *,
+    stt: Any,
+    llm: Any,
+    tts: Any,
+    instructions: str,
+    greeting: Optional[str] = None,
+    tools: Optional[List[Any]] = None,
+    hangup: bool = True,
+    transfer_to: Optional[List[Any]] = None,
+    on_event: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
+    max_tool_rounds: int = 5,
+) -> Callable[[Any], Awaitable[None]]:
+    """A call handler assembled from speech-to-text, a text model and text-to-speech.
+
+    ``greeting`` is spoken word for word. The caller can interrupt: speech stops
+    and the model answers what was said. ``tools``, ``hangup`` and
+    ``transfer_to`` work as in :func:`katcloud.voice.openai_realtime`.
+    ``on_event(call, event)`` receives ``{"type": "transcript" | "speech" |
+    "tool_call" | "error", ...}``.
+    """
+
+    async def handler(call: Any) -> None:
+        toolbox = Toolbox(call, tools, hangup, transfer_to)
+        specs = [_ACTION_SPECS[spec["name"]] if toolbox.is_action(spec["name"]) else spec for spec in toolbox.specs]
+        history: List[Dict[str, Any]] = [{"role": "system", "content": instructions}]
+        session = await stt.connect(call)
+        current: Dict[str, Any] = {"task": None}
+
+        async def notify(event: Dict[str, Any]) -> None:
+            if on_event is not None:
+                result = on_event(call, event)
+                if asyncio.iscoroutine(result):
+                    await result
+
+        async def speak(text: str) -> None:
+            if not text.strip():
+                return
+            await notify({"type": "speech", "text": text})
+            async for audio in tts.stream(text, call):
+                toolbox.heard_audio()
+                await call.send_audio(audio)
+
+        async def respond() -> None:
+            said = ""
+            try:
+                for _ in range(max_tool_rounds + 1):
+                    said, buffer, tool_calls = "", "", []
+                    async for kind, value in llm.stream(history, specs):
+                        if kind == "text":
+                            buffer += value
+                            while True:
+                                sentence, buffer = _split_sentence(buffer)
+                                if sentence is None:
+                                    break
+                                await speak(sentence)
+                                said += sentence + " "
+                        elif kind == "tool_calls":
+                            tool_calls = value
+                    if buffer.strip():
+                        await speak(buffer.strip())
+                        said += buffer.strip()
+                    message: Dict[str, Any] = {"role": "assistant", "content": said.strip() or None}
+                    if tool_calls:
+                        message["tool_calls"] = [
+                            {"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": tc["arguments"] or "{}"}}
+                            for tc in tool_calls
+                        ]
+                    history.append(message)
+                    spoke, said = bool(said.strip()), ""
+                    if not tool_calls:
+                        break
+                    for tc in tool_calls:
+                        await notify({"type": "tool_call", "name": tc["name"], "arguments": tc["arguments"]})
+                        if toolbox.is_action(tc["name"]) and not spoke:
+                            try:
+                                await speak(str(json.loads(tc["arguments"] or "{}").get("message") or ""))
+                            except ValueError:
+                                pass
+                        output = await toolbox.run(tc["name"], tc["arguments"])
+                        history.append({"role": "tool", "tool_call_id": tc["id"], "content": output})
+                    if toolbox.pending:
+                        break  # hanging up or transferring: nothing more to say
+                await toolbox.turn_done()
+            except asyncio.CancelledError:
+                _drop_unanswered_tool_calls(history)
+                if said.strip():  # keep what the caller actually heard
+                    history.append({"role": "assistant", "content": said.strip()})
+                raise
+            except Exception as error:
+                _drop_unanswered_tool_calls(history)
+                await notify({"type": "error", "error": error})
+
+        async def greet() -> None:
+            try:
+                await speak(greeting or "")
+                history.append({"role": "assistant", "content": greeting})
+            except asyncio.CancelledError:
+                history.append({"role": "assistant", "content": greeting})
+                raise
+            except Exception as error:
+                await notify({"type": "error", "error": error})
+
+        async def interrupt() -> None:
+            task = current["task"]
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            current["task"] = None
+
+        def start(coro: Any) -> None:
+            current["task"] = asyncio.ensure_future(coro)
+
+        async def phone_to_stt() -> None:
+            async for event in call:
+                if event.type == "media":
+                    if event.payload:
+                        await session.send(event.audio)
+                    continue
+                result = await toolbox.phone_event(event)
+                if result == "end":
+                    return
+                if result == "transfer_failed":
+                    await interrupt()
+                    history.append({"role": "user", "content": TRANSFER_FAILED})
+                    start(respond())
+
+        async def stt_to_model() -> None:
+            async for kind, value in session:
+                if kind == "speech_started":
+                    if toolbox.pending is None:  # the caller talks over us: stop speaking
+                        await interrupt()
+                        await call.clear()
+                elif kind == "transcript" and value:
+                    await notify({"type": "transcript", "text": value})
+                    await interrupt()
+                    history.append({"role": "user", "content": value})
+                    start(respond())
+
+        if greeting:
+            start(greet())
+        tasks = [asyncio.ensure_future(phone_to_stt()), asyncio.ensure_future(stt_to_model())]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                error = t.exception()
+                if error is not None and not isinstance(error, _ws.WebSocketClosed):
+                    raise error
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await interrupt()
+            toolbox.close()
+            await session.close()
+
+    return handler
