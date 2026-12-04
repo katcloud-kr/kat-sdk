@@ -1,6 +1,6 @@
 {
   "name": "@katcloud/sdk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "KAT Cloud API SDK for Node.js (zero dependencies).",
   "type": "module",
   "main": "./index.js",
@@ -9,14 +9,18 @@
     ".": {
       "types": "./index.d.ts",
       "default": "./index.js"
+    },
+    "./voice": {
+      "types": "./voice.d.ts",
+      "default": "./voice.js"
     }
   },
-  "files": ["index.js", "index.d.ts", "README.md"],
+  "files": ["index.js", "index.d.ts", "voice.js", "voice.d.ts", "README.md"],
   "engines": {
     "node": ">=18.17"
   },
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test test/sdk.test.js test/routes.test.js test/voice.test.js"
   },
   "keywords": ["katcloud", "telephony", "sms", "ai-call", "webhook"],
   "homepage": "https://katcloud.kr/docs/api",

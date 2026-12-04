@@ -18,6 +18,45 @@ console.log(await kat.authCheck());
 - API 문서: https://katcloud.kr/docs/api
 - 전체 사용법과 예제: https://github.com/katcloud-kr/kat-sdk
 
+## 음성 에이전트 만들기
+
+KAT Cloud 미디어 스트림은 통화 음성을 WebSocket 으로 내 서버에 이어 줍니다. `@katcloud/sdk/voice` 가 그 서버 쪽을 처리합니다. 추가 패키지는 없습니다.
+
+```js
+import { MediaStreamServer } from '@katcloud/sdk/voice';
+
+const server = new MediaStreamServer(async (call) => {
+  console.log(call.direction, call.from, call.to);
+  for await (const event of call) {
+    if (event.type === 'media') call.sendAudio(event.audio);   // 들은 소리를 그대로 돌려줍니다
+    else if (event.type === 'dtmf') console.log('누른 키', event.digit);
+  }
+}, { port: 8080, secret: 'whsec_...' });
+await server.start();
+```
+
+- 받는 것: `media`(상대 음성, G.711 8kHz, 20ms 에 160바이트), `dtmf`, `mark`, `transfer.*`, `stop`
+- 보내는 것: `call.sendAudio(buffer)`, `call.sendPcm16(pcm, sampleRate)`, `call.mark(name)`, `call.clear()`(끼어들기), `call.sendDtmf('1#')`, `call.transfer(['01012345678'], { onFail: 'resume' })`, `call.hangup()`
+- 음성 변환: `ulawToPcm16`, `pcm16ToUlaw`, `alawToPcm16`, `pcm16ToAlaw`, `resamplePcm16`
+- 함수가 끝나면 전화를 끊습니다. `secret` 을 넣으면 KAT Cloud 서명이 없는 접속은 거절합니다.
+
+KAT Cloud 는 공인 `wss://` 주소로만 접속합니다. 서버 앞에 TLS 프록시를 두거나 `tls: { key, cert }` 를 넣습니다.
+
+음성 모델 연결 처리기는 `openaiRealtime`, `geminiLive`, `elevenlabsAgent`, `deepgramAgent` 네 가지입니다.
+
+```js
+import { MediaStreamServer, openaiRealtime } from '@katcloud/sdk/voice';
+
+await new MediaStreamServer(
+  openaiRealtime({
+    apiKey: process.env.OPENAI_API_KEY,
+    instructions: '당신은 병원 예약 상담원입니다. 짧고 공손하게 답합니다.',
+    greeting: '안녕하세요, 예약 상담입니다. 무엇을 도와드릴까요?',
+  }),
+  { port: 8080, secret: 'whsec_...' },
+).start();
+```
+
 ## 0.2.0 에서 늘어난 것
 
 공개 API 의 경로를 거의 모두 메서드로 부를 수 있습니다. 메서드 하나가 API 경로 하나입니다.

@@ -45,3 +45,9 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - Python `katcloud.voice` 추가: 미디어 스트림 WebSocket 서버(`MediaStreamServer`), 통화 객체(`Call`), G.711 변환, OpenAI Realtime 연결 처리기(`openai_realtime`). 의존성 없음(WebSocket 은 `katcloud/_ws.py` 에 직접 구현).
 - 시험: 가짜 통화·가짜 모델 서버를 붙인 단위 테스트. 실제 통화와 실제 OpenAI 키로는 아직 시험하지 않았다.
 - Node 는 버전만 맞췄다.
+
+## 0.5.0 (2026-12-04) 메모
+
+- 음성 모델 연결 추가: `gemini_live`, `elevenlabs_agent`, `deepgram_agent` (Python `katcloud/_voice_models.py`).
+- Node 음성 기능 추가: `@katcloud/sdk/voice` (`node/voice.js`). 서버·통화 객체·G.711 변환·모델 연결 네 가지가 Python 과 같다. WebSocket 은 직접 구현(의존성 없음).
+- 시험: 가짜 통화·가짜 모델 서버를 붙인 단위 테스트. 실제 통화와 각 회사의 실제 키로는 아직 시험하지 않았다.
