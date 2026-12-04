@@ -17,7 +17,7 @@ import urllib.parse
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import _ws
-from ._voice_tools import TRANSFER_FAILED, Toolbox
+from ._voice_tools import TRANSFER_FAILED, Toolbox, key_pressed
 
 OPENAI_API_URL = "https://api.openai.com/v1"
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
@@ -569,18 +569,22 @@ def pipeline(
     transfer_to: Optional[List[Any]] = None,
     on_event: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
     max_tool_rounds: int = 5,
+    dtmf: bool = False,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler assembled from speech-to-text, a text model and text-to-speech.
 
     ``greeting`` is spoken word for word. The caller can interrupt: speech stops
     and the model answers what was said. ``tools``, ``hangup`` and
     ``transfer_to`` work as in :func:`katcloud.voice.openai_realtime`.
-    ``on_event(call, event)`` receives ``{"type": "transcript" | "speech" |
-    "tool_call" | "error", ...}``.
+    ``dtmf=True`` adds a ``send_dtmf`` tool that presses keypad keys. Keys the
+    caller presses stop the current answer and reach the model as a user
+    message (``(The caller pressed 1 on the keypad.)``).
+    ``on_event(call, event)`` receives ``{"type": "transcript" | "dtmf" |
+    "speech" | "tool_call" | "error", ...}``.
     """
 
     async def handler(call: Any) -> None:
-        toolbox = Toolbox(call, tools, hangup, transfer_to)
+        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
         specs = [_ACTION_SPECS[spec["name"]] if toolbox.is_action(spec["name"]) else spec for spec in toolbox.specs]
         history: List[Dict[str, Any]] = [{"role": "system", "content": instructions}]
         session = await stt.connect(call)
@@ -653,6 +657,7 @@ def pipeline(
                     spoke, said = bool(said.strip()), ""
                     if not tool_calls:
                         break
+                    quiet = True
                     for tc in tool_calls:
                         await notify({"type": "tool_call", "name": tc["name"], "arguments": tc["arguments"]})
                         if toolbox.is_action(tc["name"]) and not spoke:
@@ -662,8 +667,11 @@ def pipeline(
                                 pass
                         output = await toolbox.run(tc["name"], tc["arguments"])
                         history.append({"role": "tool", "tool_call_id": tc["id"], "content": output})
+                        quiet = quiet and not toolbox.wants_reply(tc["name"], output)
                     if toolbox.pending:
                         break  # hanging up or transferring: nothing more to say
+                    if quiet:
+                        break  # keys pressed: the phone menu speaks next
                 await toolbox.turn_done()
             except asyncio.CancelledError:
                 span.set("interrupted", True)
@@ -710,6 +718,14 @@ def pipeline(
                 if result == "transfer_failed":
                     await interrupt()
                     history.append({"role": "user", "content": TRANSFER_FAILED})
+                    start(respond())
+                elif result == "dtmf" and toolbox.pending is None:
+                    trace.debug("key pressed")
+                    await notify({"type": "dtmf", "digit": event.digit})
+                    if current["task"] is not None and not current["task"].done():
+                        await interrupt()  # a key press cuts the answer off, like speech does
+                        await call.clear()
+                    history.append({"role": "user", "content": key_pressed(event.digit)})
                     start(respond())
 
         async def stt_to_model() -> None:

@@ -136,6 +136,8 @@ export declare function openaiRealtime(opts: {
   transferTo?: TransferTarget[];
   /** Your own functions the model may call. The handler's return value goes back to the model. */
   tools?: VoiceTool[];
+  /** Let the model press keypad keys with a `send_dtmf` tool, e.g. through a phone menu (default false). */
+  dtmf?: boolean;
 }): CallHandler;
 
 export declare function geminiLive(opts: {
@@ -153,6 +155,8 @@ export declare function geminiLive(opts: {
   transferTo?: TransferTarget[];
   /** Your own functions the model may call. The handler's return value goes back to the model. */
   tools?: VoiceTool[];
+  /** Let the model press keypad keys with a `send_dtmf` tool, e.g. through a phone menu (default false). */
+  dtmf?: boolean;
 }): CallHandler;
 
 export declare function elevenlabsAgent(opts: {
@@ -170,6 +174,8 @@ export declare function elevenlabsAgent(opts: {
   transferTo?: TransferTarget[];
   /** Handlers for the client tools defined on the agent in ElevenLabs, matched by name. */
   tools?: VoiceTool[];
+  /** Run a `send_dtmf` client tool (argument `digits`) defined on the agent: it presses keypad keys. */
+  dtmf?: boolean;
 }): CallHandler;
 
 export declare function deepgramAgent(opts: {
@@ -189,6 +195,8 @@ export declare function deepgramAgent(opts: {
   transferTo?: TransferTarget[];
   /** Your own functions the model may call. The handler's return value goes back to the model. */
   tools?: VoiceTool[];
+  /** Let the model press keypad keys with a `send_dtmf` tool, e.g. through a phone menu (default false). */
+  dtmf?: boolean;
 }): CallHandler;
 
 // ---- Assembled agents: speech-to-text + text model + text-to-speech
@@ -301,6 +309,7 @@ export declare function elevenlabsTts(opts: {
 
 export type PipelineEvent =
   | { type: 'transcript'; text: string }
+  | { type: 'dtmf'; digit: string }
   | { type: 'speech'; text: string }
   | { type: 'tool_call'; name: string; arguments: string }
   | { type: 'error'; error: any };
@@ -320,7 +329,65 @@ export declare function pipeline(opts: {
   transferTo?: TransferTarget[];
   onEvent?: (call: Call, event: PipelineEvent) => any;
   maxToolRounds?: number;
+  /** Add a `send_dtmf` tool that presses keypad keys (default false). */
+  dtmf?: boolean;
 }): CallHandler;
+
+// ---- Testing without a phone
+
+/**
+ * Plays KAT Cloud's part of a call against your MediaStreamServer over loopback, for tests: sends the
+ * caller's audio in 20 ms frames, presses keys, answers marks as if the audio before them had played and
+ * keeps everything the handler sends.
+ */
+export declare class FakePhone {
+  constructor(
+    target: MediaStreamServer | string,
+    opts?: {
+      codec?: 'PCMU' | 'PCMA';
+      direction?: 'inbound' | 'outbound';
+      from?: string;
+      to?: string;
+      customParameters?: Record<string, any>;
+      /** Sign the connection like KAT Cloud (for servers started with `secret`). */
+      secret?: string;
+      /** Answer marks at once (default true). */
+      autoMark?: boolean;
+      path?: string;
+    },
+  );
+  url: string;
+  codec: 'PCMU' | 'PCMA';
+  callId: string;
+  streamId: string;
+  /** Everything the handler sent, in order. */
+  messages: Record<string, any>[];
+  /** WebSocket close code once the call has ended (1000 for a normal hang-up). */
+  closeCode: number | null;
+  readonly ended: boolean;
+  /** All audio the handler played, G.711 in the call's codec. */
+  readonly audio: Buffer;
+  /** All audio the handler played, 16-bit PCM at 8 kHz. */
+  readonly pcm16: Buffer;
+  /** The `event` of every message the handler sent. */
+  readonly events: string[];
+  /** Keys the handler pressed. */
+  readonly dtmf: string;
+  connect(): Promise<this>;
+  /** The next message with this `event` (or matching), after the one the previous call returned. */
+  waitFor(match: string | ((message: Record<string, any>) => boolean), opts?: { timeoutMs?: number }): Promise<Record<string, any>>;
+  waitForAudio(seconds?: number, opts?: { timeoutMs?: number }): Promise<Buffer>;
+  waitClosed(opts?: { timeoutMs?: number }): Promise<number>;
+  sendAudio(audio: Uint8Array, opts?: { realtime?: boolean }): Promise<void>;
+  sendPcm16(pcm: Uint8Array, sampleRate?: number, opts?: { realtime?: boolean }): Promise<void>;
+  /** A WAV file (16-bit PCM at any rate, or 8 kHz G.711, mono) or raw G.711 bytes. */
+  sendFile(path: string, opts?: { realtime?: boolean }): Promise<void>;
+  silence(seconds: number, opts?: { realtime?: boolean }): Promise<void>;
+  press(digits: string, opts?: { gapMs?: number }): Promise<void>;
+  ackMark(name: string): boolean;
+  sendEvent(event: string, data?: Record<string, any>): boolean;
+  hangup(): Promise<void>;
+}
 
 // ---- Tools from an MCP server
 

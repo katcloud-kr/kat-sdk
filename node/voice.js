@@ -684,14 +684,40 @@ const TRANSFER_TOOL = {
     'Tell the caller you are connecting them first, in the same turn, then call this.',
   parameters: { type: 'object', properties: {} },
 };
+const DTMF_TOOL = {
+  name: 'send_dtmf',
+  description:
+    'Press keys on the phone keypad, for example to choose an option in an automated phone menu ' +
+    'or to enter a number it asks for. Keys are 0-9, * and #; a comma waits half a second. ' +
+    'After pressing, stay silent and listen to what the menu says next.',
+  parameters: {
+    type: 'object',
+    properties: { digits: { type: 'string', description: 'The keys to press in order, for example "1" or "1234#".' } },
+    required: ['digits'],
+  },
+};
+const DTMF_MAX = 20;
 const TRANSFER_FAILED = '(System: the transfer failed, nobody answered. Tell the caller.)';
+
+/** What the model is told when the caller presses a key. */
+const keyPressed = (digit) => `(The caller pressed ${digit} on the keypad.)`;
+
+/** The keys to press, without spaces. Throws for anything but 0-9, *, # and commas. */
+export function _checkDigits(digits) {
+  const text = String(digits ?? '').replace(/\s+/g, '');
+  if (!text.replace(/,/g, '')) throw new Error('no keys to press');
+  if (text.length > DTMF_MAX) throw new Error(`at most ${DTMF_MAX} keys at a time`);
+  const bad = [...new Set(text.replace(/[0-9*#,]/g, ''))].sort().join('');
+  if (bad) throw new Error(`only 0-9, * and # can be pressed, not ${bad}`);
+  return text;
+}
 
 /**
  * The tools of one call: runs your handlers and carries out hang-up / transfer once the model's words
  * have played. A tool is `{ name, description?, parameters?, handler(args, call) }`.
  */
 class Toolbox {
-  constructor(call, { tools, hangup = true, transferTo } = {}, quietMs = 8000) {
+  constructor(call, { tools, hangup = true, transferTo, dtmf = false } = {}, quietMs = 8000) {
     this.call = call;
     this.trace = traceOf(call);
     this.transferTo = transferTo ?? [];
@@ -704,6 +730,8 @@ class Toolbox {
     this.actions = [];
     if (hangup) this.actions.push('hang_up');
     if (this.transferTo.length && call.direction !== 'outbound') this.actions.push('transfer_call');
+    this.dtmf = Boolean(dtmf) && !this.tools.has('send_dtmf');
+    this.dtmfPauseMs = 500;
     this.pending = null;
     this.lastAudio = Date.now();
     this.timer = null;
@@ -717,11 +745,34 @@ class Toolbox {
       parameters: t.parameters ?? { type: 'object', properties: {} },
     }));
     const builtin = this.actions.filter((a) => !this.tools.has(a)).map((a) => ({ ...(a === 'hang_up' ? HANGUP_TOOL : TRANSFER_TOOL) }));
-    return [...own, ...builtin];
+    return [...own, ...builtin, ...(this.dtmf ? [{ ...DTMF_TOOL }] : [])];
   }
 
   knows(name) {
-    return this.tools.has(name) || this.actions.includes(name);
+    return this.tools.has(name) || this.actions.includes(name) || (this.dtmf && name === 'send_dtmf');
+  }
+
+  /** Should the model speak about this result? Not after pressing keys: the phone menu talks next. */
+  wantsReply(name, output) {
+    return !(this.dtmf && name === 'send_dtmf' && !String(output).startsWith('error:'));
+  }
+
+  async _press(args) {
+    let digits;
+    try {
+      if (typeof args === 'string') args = args.trim() ? JSON.parse(args) : {};
+      digits = _checkDigits(args?.digits);
+    } catch (e) {
+      this.trace.event('send_dtmf refused', { error: e?.message ?? String(e) }, 'warn');
+      return `error: ${e?.message || e}`;
+    }
+    const groups = digits.split(',');
+    for (let i = 0; i < groups.length; i++) {
+      if (i) await new Promise((resolve) => setTimeout(resolve, this.dtmfPauseMs));
+      if (groups[i] && !this.call.sendDtmf(groups[i])) return 'error: the call has ended';
+    }
+    this.trace.event('send_dtmf', { keys: digits.replace(/,/g, '').length }); // not the keys: they may be a PIN
+    return 'pressed ' + digits;
   }
 
   isAction(name) {
@@ -740,6 +791,7 @@ class Toolbox {
       this.lastAudio = Date.now();
       return 'ok';
     }
+    if (this.dtmf && name === 'send_dtmf') return this._press(args);
     const tool = this.tools.get(name);
     if (!tool) {
       this.trace.event('unknown tool', { tool: name }, 'warn');
@@ -773,9 +825,13 @@ class Toolbox {
     this.call.mark(MARK_PREFIX + action);
   }
 
-  /** Handle a non-audio event from the phone. Returns 'end', 'transfer_failed' or null. */
+  /** Handle a non-audio event from the phone. Returns 'end', 'transfer_failed', 'dtmf' or null. */
   phoneEvent(event) {
     if (event.type === 'stop') return 'end';
+    if (event.type === 'dtmf' && event.digit) {
+      this.trace.debug('key pressed');
+      return 'dtmf';
+    }
     if (event.type === 'mark' && event.name === MARK_PREFIX + 'hang_up') {
       this.trace.event('hanging up');
       return 'end'; // the handler returns = hang up
@@ -821,9 +877,12 @@ async function run(modelWs, phoneToModel, modelToPhone, cleanup) {
  * the handler's return value is given back to the model.
  * `hangup` (default true) lets the model end the call with a `hang_up` tool, after its last words have
  * played. `transferTo` lists numbers the model may hand the call to (`transfer_call` tool, inbound only).
+ * `dtmf: true` lets the model press keypad keys with a `send_dtmf` tool, for example to get through a phone
+ * menu on an outbound call (off by default). Keys the caller presses are always passed to the model as a
+ * short user message, for example `(The caller pressed 1 on the keypad.)`.
  * @param {{ apiKey: string, instructions: string, model?: string, voice?: string, greeting?: string,
  *   session?: object, url?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
- *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[] }} opts
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean }} opts
  */
 export function openaiRealtime(opts) {
   const { apiKey, instructions, model = 'gpt-realtime-2.1', voice, greeting, session, onEvent } = opts;
@@ -853,8 +912,21 @@ export function openaiRealtime(opts) {
     const answer = async (item, followUp) => {
       const output = await toolbox.run(item.name, item.arguments);
       send({ type: 'conversation.item.create', item: { type: 'function_call_output', call_id: item.call_id, output } });
-      if (!followUp) return;
+      if (!followUp || !toolbox.wantsReply(item.name, output)) return;
       if (active) await new Promise((resolve) => waiting.push(resolve));
+      send({ type: 'response.create' });
+    };
+    let replyQueued = false; // one answer for keys pressed in a row
+    const key = async (digit) => {
+      send({ type: 'conversation.item.create', item: { type: 'message', role: 'user', content: [{ type: 'input_text', text: keyPressed(digit) }] } });
+      if (replyQueued) return;
+      replyQueued = true;
+      if (active) {
+        send({ type: 'response.cancel' }); // a key press cuts the model off, like speech does
+        call.clear();
+        await new Promise((resolve) => waiting.push(resolve));
+      }
+      replyQueued = false;
       send({ type: 'response.create' });
     };
     send({ type: 'session.update', session: config });
@@ -870,6 +942,7 @@ export function openaiRealtime(opts) {
           const result = toolbox.phoneEvent(event);
           if (result === 'end') return;
           if (result === 'transfer_failed') say(TRANSFER_FAILED);
+          else if (result === 'dtmf') detach(key(event.digit));
         }
       },
       async () => {
@@ -905,10 +978,11 @@ export function openaiRealtime(opts) {
 /**
  * Call handler: connect the caller to a Google Gemini Live model. Caller audio is sent as 16-bit PCM at
  * 8 kHz; the model's 24 kHz speech is converted back to the call's codec.
- * `tools`, `hangup` and `transferTo` work as in `openaiRealtime`.
+ * `tools`, `hangup`, `transferTo` and `dtmf` work as in `openaiRealtime`. Keys the caller presses reach
+ * the model as text.
  * @param {{ apiKey: string, instructions: string, model?: string, voice?: string, greeting?: string,
  *   setup?: object, url?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
- *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[] }} opts
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean }} opts
  */
 export function geminiLive(opts) {
   const { apiKey, instructions, model = 'gemini-4-live', voice, greeting, setup, onEvent } = opts;
@@ -966,6 +1040,7 @@ export function geminiLive(opts) {
           const result = toolbox.phoneEvent(event);
           if (result === 'end') return;
           if (result === 'transfer_failed') say(TRANSFER_FAILED);
+          else if (result === 'dtmf') say(keyPressed(event.digit));
         }
       },
       async () => {
@@ -1005,10 +1080,12 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * `tools`: handlers for the agent's client tools. The tools themselves are defined on the agent in
  * ElevenLabs; here a handler with the same name runs them (`hang_up` / `transfer_call` included, when the
  * agent has client tools with those names). When the agent ends the conversation itself, the call is hung
- * up after its last words have played.
+ * up after its last words have played. `dtmf: true` runs a client tool named `send_dtmf` (argument `digits`)
+ * that presses keypad keys; add that client tool to the agent. Keys the caller presses are sent to the agent
+ * as a user message.
  * @param {{ agentId: string, apiKey?: string, instructions?: string, greeting?: string, init?: object,
  *   url?: string, signedUrlEndpoint?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
- *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[] }} opts
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean }} opts
  */
 export function elevenlabsAgent(opts) {
   const { agentId, apiKey, instructions, greeting, init, onEvent } = opts;
@@ -1057,6 +1134,9 @@ export function elevenlabsAgent(opts) {
           const result = toolbox.phoneEvent(event);
           if (result === 'end') return;
           if (result === 'transfer_failed') ws.send(JSON.stringify({ type: 'user_message', text: TRANSFER_FAILED }));
+          else if (result === 'dtmf' && ready && !agentLeft) {
+            ws.send(JSON.stringify({ type: 'user_message', text: keyPressed(event.digit) }));
+          }
         }
       },
       async () => {
@@ -1109,11 +1189,12 @@ export function elevenlabsAgent(opts) {
 /**
  * Call handler: connect the caller to a Deepgram Voice Agent. Phone audio passes straight through.
  * `listen`, `think` and `speak` are the provider objects of the Settings message.
- * `tools`, `hangup` and `transferTo` work as in `openaiRealtime`.
+ * `tools`, `hangup`, `transferTo` and `dtmf` work as in `openaiRealtime`. Keys the caller presses reach
+ * the agent as text.
  * @param {{ apiKey: string, instructions: string, greeting?: string, listen?: object, think?: object,
  *   speak?: object, settings?: object, url?: string, keepAliveMs?: number,
  *   onEvent?: (call: Call, event: any) => any, hangup?: boolean,
- *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[] }} opts
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean }} opts
  */
 export function deepgramAgent(opts) {
   const { apiKey, instructions, greeting, listen, think, speak, settings, onEvent } = opts;
@@ -1157,6 +1238,7 @@ export function deepgramAgent(opts) {
           const result = toolbox.phoneEvent(event);
           if (result === 'end') return;
           if (result === 'transfer_failed') ws.send(JSON.stringify({ type: 'InjectUserMessage', content: TRANSFER_FAILED }));
+          else if (result === 'dtmf' && ready) ws.send(JSON.stringify({ type: 'InjectUserMessage', content: keyPressed(event.digit) }));
         }
       },
       async () => {
@@ -1190,7 +1272,7 @@ export function deepgramAgent(opts) {
 }
 
 // Internals shared with voice-pipeline.js.
-export { Toolbox as _Toolbox, TRANSFER_FAILED as _TRANSFER_FAILED };
+export { Toolbox as _Toolbox, TRANSFER_FAILED as _TRANSFER_FAILED, keyPressed as _keyPressed };
 export {
   VoiceServiceError,
   deepgramStt,
@@ -1204,3 +1286,4 @@ export {
 } from './voice-pipeline.js';
 export { McpError, mcpTools } from './voice-mcp.js';
 export { anthropicChat } from './voice-anthropic.js';
+export { FakePhone } from './voice-testing.js';

@@ -29,7 +29,40 @@ TRANSFER = {
     ),
     "parameters": {"type": "object", "properties": {}},
 }
+DTMF = {
+    "name": "send_dtmf",
+    "description": (
+        "Press keys on the phone keypad, for example to choose an option in an automated phone menu "
+        "or to enter a number it asks for. Keys are 0-9, * and #; a comma waits half a second. "
+        "After pressing, stay silent and listen to what the menu says next."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"digits": {"type": "string", "description": 'The keys to press in order, for example "1" or "1234#".'}},
+        "required": ["digits"],
+    },
+}
+DTMF_MAX = 20
+DTMF_PAUSE_SECONDS = 0.5
 TRANSFER_FAILED = "(System: the transfer failed, nobody answered. Tell the caller.)"
+
+
+def key_pressed(digit: Any) -> str:
+    """What the model is told when the caller presses a key."""
+    return "(The caller pressed %s on the keypad.)" % digit
+
+
+def check_digits(digits: Any) -> str:
+    """The keys to press, without spaces. Raises ValueError for anything but 0-9, *, # and commas."""
+    text = "".join(str(digits if digits is not None else "").split())
+    if not text.replace(",", ""):
+        raise ValueError("no keys to press")
+    if len(text) > DTMF_MAX:
+        raise ValueError("at most %d keys at a time" % DTMF_MAX)
+    bad = sorted(set(c for c in text if c not in "0123456789*#,"))
+    if bad:
+        raise ValueError("only 0-9, * and # can be pressed, not %s" % "".join(bad))
+    return text
 _ACTIONS = ("hang_up", "transfer_call")
 _JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean", list: "array", dict: "object"}
 
@@ -123,7 +156,9 @@ def _wants_call(fn: Callable[..., Any]) -> bool:
 class Toolbox:
     """The tools of one call: runs them and carries out hang-up / transfer once the model's words have played."""
 
-    def __init__(self, call: Any, tools: Any, hangup: bool, transfer_to: Any, quiet_seconds: float = 8.0) -> None:
+    def __init__(
+        self, call: Any, tools: Any, hangup: bool, transfer_to: Any, quiet_seconds: float = 8.0, dtmf: bool = False
+    ) -> None:
         self.call = call
         self.trace = trace_of(call)
         self.transfer_to = list(transfer_to or [])
@@ -137,19 +172,26 @@ class Toolbox:
             self.actions.append("hang_up")
         if self.transfer_to and call.direction != "outbound":
             self.actions.append("transfer_call")
+        self.dtmf = bool(dtmf) and "send_dtmf" not in self.tools
         self.pending: Optional[str] = None
         self.last_audio = time.monotonic()
         self._settle: Optional["asyncio.Future[Any]"] = None
         self._jobs: "set[asyncio.Future[Any]]" = set()
+        self.dtmf_pause = DTMF_PAUSE_SECONDS
 
     @property
     def specs(self) -> List[Dict[str, Any]]:
         """``{"name", "description", "parameters"}`` for every tool, your own first."""
         own = [{k: s[k] for k in ("name", "description", "parameters")} for s in self.tools.values()]
-        return own + [dict(HANGUP if a == "hang_up" else TRANSFER) for a in self.actions if a not in self.tools]
+        builtin = [dict(HANGUP if a == "hang_up" else TRANSFER) for a in self.actions if a not in self.tools]
+        return own + builtin + ([dict(DTMF)] if self.dtmf else [])
 
     def knows(self, name: Any) -> bool:
-        return name in self.tools or name in self.actions
+        return name in self.tools or name in self.actions or (self.dtmf and name == "send_dtmf")
+
+    def wants_reply(self, name: Any, output: str) -> bool:
+        """Should the model speak about this result? Not after pressing keys: the phone menu talks next."""
+        return not (self.dtmf and name == "send_dtmf" and not output.startswith("error:"))
 
     def is_action(self, name: Any) -> bool:
         return name in self.actions and name not in self.tools
@@ -162,6 +204,8 @@ class Toolbox:
             if self._settle is None:
                 self._settle = asyncio.ensure_future(self._wait_quiet())
             return "ok"
+        if self.dtmf and name == "send_dtmf":
+            return await self._press(arguments)
         spec = self.tools.get(name)
         if spec is None:
             self.trace.event("unknown tool", 30, tool=name)
@@ -185,6 +229,22 @@ class Toolbox:
         if result is None:
             return "ok"
         return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+
+    async def _press(self, arguments: Any) -> str:
+        try:
+            if isinstance(arguments, str):
+                arguments = json.loads(arguments) if arguments.strip() else {}
+            digits = check_digits((arguments or {}).get("digits"))
+        except (ValueError, AttributeError) as error:
+            self.trace.event("send_dtmf refused", 30, error=str(error))
+            return "error: %s" % error
+        for i, group in enumerate(digits.split(",")):
+            if i:
+                await asyncio.sleep(self.dtmf_pause)
+            if group and not await self.call.send_dtmf(group):
+                return "error: the call has ended"
+        self.trace.event("send_dtmf", keys=len(digits.replace(",", "")))  # not the keys: they may be a PIN
+        return "pressed " + digits
 
     def spawn(self, coro: Any) -> None:
         """Run a slow tool without holding up the audio."""
@@ -215,9 +275,12 @@ class Toolbox:
             self._settle = None
 
     async def phone_event(self, event: Any) -> Optional[str]:
-        """Handle a non-audio event from the phone. Returns "end" to finish the call, "transfer_failed", or None."""
+        """Handle a non-audio event from the phone. Returns "end" to finish the call, "transfer_failed", "dtmf" or None."""
         if event.type == "stop":
             return "end"
+        if event.type == "dtmf" and event.digit:
+            self.trace.debug("key pressed")
+            return "dtmf"
         if event.type == "mark" and event.name == MARK_PREFIX + "hang_up":
             self.trace.event("hanging up")
             return "end"  # the handler returns, which hangs up

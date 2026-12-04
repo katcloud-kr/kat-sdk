@@ -87,6 +87,15 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - 코드: `katcloud/_voice_trace.py`, `node/voice-trace.js`. 도구 기록은 Toolbox 에 있어서 네 음성 모델 연결과 pipeline 모두에 적용된다. 차례 span·첫 응답 시간은 pipeline 만.
 - 시험: 가짜 부품으로 로그·span 구조 확인(Python 은 OpenTelemetry 있을 때와 없을 때, Node 는 임시 폴더에 OpenTelemetry 를 깔아 확인). CI 는 Python 만 opentelemetry-sdk 를 깔아 span 까지 본다.
 
+## 0.12.0 (2026-12-05) 메모
+
+- 키패드(DTMF): `dtmf=True`(Node `dtmf: true`, 기본 꺼짐)이면 네 음성 모델 연결과 pipeline 에 `send_dtmf` 도구(인자 `digits`)가 생긴다. 기존 `call.send_dtmf` 로 보내고, `0-9 * #` 만, 20자까지, 쉼표는 0.5초 쉼. 잘못된 글자는 보내지 않고 `error: ...` 를 모델에게 돌려준다. 누른 뒤에는 모델에게 말할 차례를 따로 주지 않는다(OpenAI 는 `response.create` 안 보냄, pipeline 은 다음 요청 안 함, 오류일 때만 줌). 로그·span 에는 키 개수만 남긴다(PIN 일 수 있어서).
+- 상대가 누른 키: 늘 모델에게 `(The caller pressed N on the keypad.)` 로 전달. OpenAI 는 대화 항목 + `response.create`(말하던 중이면 `response.cancel`·`clear` 뒤), Gemini 는 `clientContent`, ElevenLabs 는 `user_message`, Deepgram 은 `InjectUserMessage`, pipeline 은 하던 답을 끊고 사용자 메시지로 넣은 뒤 새로 답한다(`on_event` 에 `dtmf`). Gemini·ElevenLabs·Deepgram 은 `clear` 를 따로 보내지 않는다(문자 입력에 모델이 스스로 말을 멈추는지는 실제 서비스로 확인하지 않음).
+- ElevenLabs 는 도구 정의가 에이전트 쪽에 있어서, 에이전트에 `send_dtmf` client tool 을 직접 추가해야 한다.
+- `FakePhone`(Python `katcloud.voice.FakePhone`, Node `FakePhone`): 내 MediaStreamServer 에 127.0.0.1 로 붙어 KAT 역할(connected·start·media·dtmf·mark·stop)을 한다. 20 ms 프레임 실시간 전송, WAV(16비트 PCM·8 kHz G.711) 변환, mark 즉시 응답(`auto_mark=False` 로 끔), 서명 헤더(`secret`), 받은 메시지·소리·키 모음. 코드는 `katcloud/_voice_testing.py`, `node/voice-testing.js`.
+- `examples/python`, `examples/node` 에 에코·OpenAI Realtime + 도구·조립형·FakePhone 시험 예제 추가. 예제 시험(에코)은 CI 에서도 돈다.
+- 시험: 새 단위 테스트 `test_voice_dtmf.py`·`test_voice_fakephone.py`, `voice-dtmf.test.js`·`voice-fakephone.test.js`. 전부 가짜 서버(loopback). 실제 모델·실제 전화로 ARS 메뉴를 지나가는 시험은 하지 않았다.
+
 ## 0.11.0 (2026-12-05) 메모
 
 - 음성 합성 부품 `deepgram_tts`(Aura REST `/v1/speak`, mulaw·alaw 8000, container=none), `google_tts`(Cloud TTS `text:synthesize`, MULAW·ALAW 8000, WAV 머리글 제거, `api_key` 또는 `access_token`+`project`).

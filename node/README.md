@@ -82,6 +82,23 @@ const handler = openaiRealtime({
 - `transferTo`: 받는 전화에서 모델이 사람에게 통화를 넘깁니다. 아무도 받지 않으면 모델에게 돌아옵니다.
 - ElevenLabs 는 도구 정의를 ElevenLabs 화면의 에이전트(client tool)에 두고, 여기서는 같은 이름의 `handler` 가 실행만 합니다.
 
+### 키패드 번호 누르기
+
+`dtmf: true` 를 주면 모델이 `send_dtmf` 도구로 키패드 번호를 누릅니다(기본 꺼짐). 거는 전화에서 상대 회사의 ARS 메뉴를 지나가거나 번호 입력을 요구받을 때 씁니다.
+
+```js
+const handler = openaiRealtime({
+  apiKey: '...',
+  instructions: '병원 ARS 에 전화해 예약 창구로 연결한 뒤 예약을 확인합니다.',
+  dtmf: true,
+});
+```
+
+- 누를 수 있는 키는 `0-9`, `*`, `#` 이고 한 번에 20개까지입니다. 쉼표(`,`)는 0.5초 쉽니다. 그 밖의 글자는 누르지 않고 오류를 모델에게 돌려줍니다.
+- 번호를 누른 뒤에는 모델이 따로 말하지 않고 메뉴 안내를 기다립니다. 누른 번호는 기록(로그·span)에 남기지 않고 개수만 남깁니다.
+- 상대가 누른 키는 설정과 관계없이 모델에게 `(The caller pressed 1 on the keypad.)` 같은 사용자 메시지로 전달됩니다. OpenAI Realtime 과 조립형(pipeline)은 말하던 중이면 말을 멈춥니다. OpenAI Realtime 은 대화 항목, Gemini Live 는 `clientContent`, ElevenLabs 는 `user_message`, Deepgram 은 `InjectUserMessage` 로 보냅니다.
+- ElevenLabs 는 다른 도구처럼 에이전트에 `send_dtmf` client tool(인자 `digits`, 문자열)을 직접 추가해야 합니다.
+
 ### MCP 서버의 도구 쓰기
 
 MCP 서버(HTTP)가 가진 도구를 그대로 통화 중 도구로 쓸 수 있습니다. 프로그램을 시작할 때 한 번 불러옵니다.
@@ -116,10 +133,45 @@ await new MediaStreamServer(handler, { port: 8765 }).start();
 
 - 상대가 말을 시작하면 하던 말을 멈추고(끼어들기) 새로 들은 말에 답합니다.
 - `tools`, 끊기(`hangup`), `transferTo` 는 위와 같습니다. 끊거나 넘길 때 할 말은 모델이 도구 인자로 넘기고, 그 말이 다 재생된 뒤 실행합니다.
-- `onEvent(call, event)` 로 `transcript`(들은 말), `speech`(한 말), `tool_call`, `error` 를 받습니다.
+- `onEvent(call, event)` 로 `transcript`(들은 말), `dtmf`(상대가 누른 키, `digit`), `speech`(한 말), `tool_call`, `error` 를 받습니다.
+- `dtmf: true` 와 상대가 누른 키는 위 "키패드 번호 누르기" 와 같습니다.
 - Gemini 글 모델: `openaiChat({ apiKey: GEMINI_KEY, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-flash-lite-latest' })`. 도구 호출에 붙는 Gemini 서명은 SDK 가 그대로 돌려줍니다.
 - 음성 합성: `openaiTts`, `elevenlabsTts`, `deepgramTts`(Deepgram Aura, `model` 로 목소리·언어), `googleTts`(Google Cloud, 기본 `ko-KR`). `googleTts` 는 `apiKey` 또는 `accessToken`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다.
 - `anthropicChat()`: 글 모델로 Claude 를 씁니다. 이 부품만 Anthropic 공식 패키지가 필요합니다: `npm install @anthropic-ai/sdk`. 키는 `apiKey` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-opus-5-5`, `effort`(기본 `'low'`)로 답하기 전에 생각하는 정도를 정합니다.
+
+### 전화 없이 시험하기
+
+`FakePhone` 은 KAT Cloud 쪽 역할을 대신해 내 `MediaStreamServer` 에 로컬(127.0.0.1)로 접속합니다. 공개 주소, 터널, 실제 전화 없이 처리기를 단위 테스트할 수 있습니다.
+
+```js
+import { FakePhone, MediaStreamServer } from '@katcloud/sdk/voice';
+
+const server = await new MediaStreamServer(handle, { host: '127.0.0.1', port: 0 }).start();
+const phone = await new FakePhone(server, { from: '01012345678' }).connect();
+await phone.sendFile('hello.wav');                // 20 ms 씩 실제 통화 속도로
+await phone.waitForAudio(0.5);                    // 처리기가 0.5초 이상 말할 때까지
+await phone.press('1');
+assert.equal(await phone.waitClosed(), 1000);     // 처리기가 통화를 끝냄
+await phone.hangup();
+await server.close();
+```
+
+- 접속하면 `connected`, `start` 를 보내고, 처리기가 보낸 메시지는 `phone.messages` 에 순서대로 쌓입니다. 재생한 소리는 `phone.audio`(G.711)·`phone.pcm16`, 누른 키는 `phone.dtmf` 입니다.
+- 소리 보내기: `sendAudio(G.711 Buffer)`, `sendPcm16(pcm, sampleRate)`, `sendFile(경로)`(WAV 16비트 PCM 아무 주파수나 8 kHz G.711, 모노, 또는 G.711 원본), `silence(초)`. `{ realtime: false }` 면 기다리지 않고 한 번에 보냅니다.
+- `press('12#')` 로 키를 누르고, `sendEvent('transfer.failed', {...})` 로 그 밖의 이벤트를 보냅니다. `hangup()` 은 `stop` 을 보내고 끊습니다.
+- `mark` 는 바로 재생이 끝난 것으로 답합니다. 직접 답하려면 `new FakePhone(server, { autoMark: false })` 로 만들고 `ackMark(name)` 을 부릅니다.
+- `waitFor('media')` 는 처리기가 보낸 다음 메시지를 기다립니다(이전에 돌려준 것 다음부터). 조건 함수도 받습니다.
+- `codec: 'PCMA'`, `direction: 'outbound'`, `customParameters` 로 통화 조건을 바꾸고, 서버에 `secret` 을 걸었다면 같은 값을 `secret` 으로 주면 KAT Cloud 처럼 서명합니다.
+- 음성 모델을 쓰는 처리기는 모델 회사에 실제로 접속합니다. 모델 없이 시험하려면 모델 주소(`url`, `baseUrl`)를 가짜 서버로 바꿉니다(저장소의 `node/test` 참고).
+
+### 예제
+
+`examples/node` 에 바로 돌려 볼 수 있는 짧은 예제가 있습니다. 키는 환경 변수에서만 읽습니다.
+
+- `echo-server.mjs`: 받은 소리를 돌려주는 기본형, 1 을 누르면 끊기
+- `echo.test.mjs`: 위 처리기를 `FakePhone` 으로 시험(`node --test examples/node/echo.test.mjs`)
+- `realtime-agent.mjs`: OpenAI Realtime 상담원 + 주문 조회 도구 + 사람에게 넘기기
+- `pipeline-agent.mjs`: OpenAI 음성 인식·글 모델·음성 합성 조립, 키패드 번호 누르기
 
 ### 통화 기록과 추적
 
