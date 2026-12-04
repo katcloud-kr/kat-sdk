@@ -270,6 +270,7 @@ class RealtimeBridgeTests(unittest.TestCase):
                 greeting="안녕하세요",
                 session={"audio": {"input": {"turn_detection": {"type": "semantic_vad"}}}},
                 url="ws://127.0.0.1:%d/v1/realtime" % port,
+                hangup=False,
                 on_event=lambda call, event: events.append(event["type"]),
             )
             async with MediaStreamServer(handler, host="127.0.0.1", port=0) as server:
@@ -313,6 +314,87 @@ class RealtimeBridgeTests(unittest.TestCase):
         self.assertEqual(out[1]["media"]["payload"], b64(b"\x11" * 160))
         self.assertEqual(events[:2], ["input_audio_buffer.speech_started", "response.output_audio.delta"])
         self.assertTrue(model.get("closed"))
+
+
+    def _tool_run(self, tool, direction, drive, **options):
+        model = {"messages": []}
+
+        async def fake_model(reader, writer):
+            _, headers = await _ws.read_request(reader)
+            ws = await _ws.accept(reader, writer, headers)
+            try:
+                while True:
+                    msg = json.loads(await ws.recv())
+                    model["messages"].append(msg)
+                    if msg["type"] == "input_audio_buffer.append" and not model.get("called"):
+                        model["called"] = True
+                        await ws.send(json.dumps({"type": "response.output_audio.delta", "delta": b64(b"\x11" * 160)}))
+                        item = {"type": "function_call", "name": tool, "call_id": "fc_1", "arguments": "{}"}
+                        await ws.send(json.dumps({"type": "response.output_item.done", "item": item}))
+                        await ws.send(json.dumps({"type": "response.done"}))
+            except _ws.WebSocketClosed:
+                pass
+
+        async def go():
+            fake = await asyncio.start_server(fake_model, "127.0.0.1", 0)
+            port = fake.sockets[0].getsockname()[1]
+            handler = openai_realtime(api_key="k", instructions="x", url="ws://127.0.0.1:%d/v1/realtime" % port, **options)
+            async with MediaStreamServer(handler, host="127.0.0.1", port=0) as server:
+                ws = await dial(server)
+                start = json.loads(json.dumps(START))
+                start["start"]["direction"] = direction
+                await ws.send(json.dumps(start))
+                await ws.send(json.dumps(media(b"\x22" * 160)))
+                out = [await recv_json(ws), await recv_json(ws)]
+                result = await drive(ws, out)
+            fake.close()
+            await fake.wait_closed()
+            return out, result
+
+        out, result = run(go())
+        return model, out, result
+
+    def test_hang_up_tool(self):
+        async def drive(ws, out):
+            # KAT reports the mark once the goodbye has played; the handler then ends and the call is hung up
+            await ws.send(json.dumps({"event": "mark", "streamSid": "MZ1", "mark": {"name": out[1]["mark"]["name"]}}))
+            with self.assertRaises(_ws.WebSocketClosed) as cm:
+                await asyncio.wait_for(ws.recv(), 3)
+            return cm.exception.code
+
+        model, out, code = self._tool_run("hang_up", "outbound", drive, transfer_to=["01011112222"])
+        tools = model["messages"][0]["session"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["hang_up"])  # no transfer tool on outbound calls
+        self.assertEqual(out[0]["event"], "media")
+        self.assertEqual(out[1], {"event": "mark", "mark": {"name": "katcloud:hang_up"}, "streamSid": "MZ1"})
+        self.assertIn(
+            {"type": "conversation.item.create", "item": {"type": "function_call_output", "call_id": "fc_1", "output": "ok"}},
+            model["messages"],
+        )
+        self.assertEqual(code, 1000)
+
+    def test_transfer_tool(self):
+        async def drive(ws, out):
+            await ws.send(json.dumps({"event": "mark", "streamSid": "MZ1", "mark": {"name": out[1]["mark"]["name"]}}))
+            transfer = await recv_json(ws)
+            failed = {"event": "transfer.failed", "streamSid": "MZ1", "transfer": {"reason": "NO_TARGET_ANSWERED", "resumed": True}}
+            await ws.send(json.dumps(failed))
+            await asyncio.sleep(0.2)
+            await ws.send(json.dumps({"event": "stop", "streamSid": "MZ1", "stop": {}}))
+            with self.assertRaises(_ws.WebSocketClosed):
+                await asyncio.wait_for(ws.recv(), 3)
+            return transfer
+
+        model, out, transfer = self._tool_run(
+            "transfer_call", "inbound", drive, transfer_to=["01011112222"], session={"tools": [{"type": "function", "name": "mine"}]}
+        )
+        tools = model["messages"][0]["session"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["mine", "hang_up", "transfer_call"])
+        self.assertEqual(out[1]["mark"]["name"], "katcloud:transfer_call")
+        self.assertEqual(transfer["transfer"], {"targets": [{"number": "01011112222"}], "onFail": "resume"})
+        kinds = [m["type"] for m in model["messages"]]
+        self.assertEqual(kinds[-1], "response.create")  # the model is told the transfer failed
+        self.assertIn("transfer failed", model["messages"][-2]["item"]["content"][0]["text"])
 
 
 if __name__ == "__main__":

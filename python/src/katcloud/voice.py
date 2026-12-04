@@ -545,6 +545,25 @@ class MediaStreamServer:
 # ---------------------------------------------------------------- speech-to-speech bridge
 
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
+_MARK_PREFIX = "katcloud:"
+_HANGUP_TOOL = {
+    "type": "function",
+    "name": "hang_up",
+    "description": (
+        "End the phone call. Use it when the caller asks to hang up or the conversation is finished. "
+        "Say a short goodbye first, in the same turn, then call this."
+    ),
+    "parameters": {"type": "object", "properties": {}},
+}
+_TRANSFER_TOOL = {
+    "type": "function",
+    "name": "transfer_call",
+    "description": (
+        "Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help. "
+        "Tell the caller you are connecting them first, in the same turn, then call this."
+    ),
+    "parameters": {"type": "object", "properties": {}},
+}
 
 
 def _merge(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
@@ -567,6 +586,8 @@ def openai_realtime(
     url: str = OPENAI_REALTIME_URL,
     on_event: Optional[Callable[[Call, Dict[str, Any]], Any]] = None,
     ssl: Any = None,
+    hangup: bool = True,
+    transfer_to: Optional[List[Any]] = None,
 ) -> Handler:
     """A call handler that connects the caller to an OpenAI Realtime model.
 
@@ -578,6 +599,12 @@ def openai_realtime(
     ``session.update`` message (tools, turn detection, and so on).
     ``on_event(call, event)``: called for every event from the model, for
     logging, transcripts or tool calls.
+
+    ``hangup``: let the model end the call (a ``hang_up`` tool; on by default).
+    The call ends after the model's last words have been played.
+    ``transfer_to``: phone numbers (or ``{"number", "timeoutSec"}``) the model
+    may hand the call to with a ``transfer_call`` tool. Inbound calls only; if
+    nobody answers, the call returns to the model.
     """
 
     async def handler(call: Call) -> None:
@@ -596,6 +623,14 @@ def openai_realtime(
             config["audio"]["output"]["voice"] = voice
         if session:
             _merge(config, session)
+        own_tools = []
+        if hangup:
+            own_tools.append(_HANGUP_TOOL)
+        if transfer_to and call.direction != "outbound":
+            own_tools.append(_TRANSFER_TOOL)
+        if own_tools:
+            config["tools"] = list(config.get("tools") or []) + own_tools
+        pending = {"action": None}  # tool the model called; carried out once its words have played
 
         async def send(message: Dict[str, Any]) -> None:
             await model_ws.send(json.dumps(message, separators=(",", ":")))
@@ -604,6 +639,24 @@ def openai_realtime(
             async for event in call:
                 if event.type == "media" and event.payload:
                     await send({"type": "input_audio_buffer.append", "audio": event.payload})
+                elif event.type == "mark" and event.name == _MARK_PREFIX + "hang_up":
+                    return  # returning ends the handler, which hangs up
+                elif event.type == "mark" and event.name == _MARK_PREFIX + "transfer_call":
+                    await call.transfer(*(transfer_to or []), on_fail="resume")
+                elif event.type == "transfer.failed":
+                    await send(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [
+                                    {"type": "input_text", "text": "(System: the transfer failed, nobody answered. Tell the caller.)"}
+                                ],
+                            },
+                        }
+                    )
+                    await send({"type": "response.create"})
                 elif event.type == "stop":
                     return
 
@@ -622,6 +675,19 @@ def openai_realtime(
                         await call.send_audio_base64(event["delta"])
                 elif kind == "input_audio_buffer.speech_started":
                     await call.clear()
+                elif kind == "response.output_item.done":
+                    item = event.get("item") or {}
+                    if item.get("type") == "function_call" and item.get("name") in ("hang_up", "transfer_call"):
+                        pending["action"] = item["name"]
+                        await send(
+                            {
+                                "type": "conversation.item.create",
+                                "item": {"type": "function_call_output", "call_id": item.get("call_id"), "output": "ok"},
+                            }
+                        )
+                elif kind == "response.done" and pending["action"]:
+                    action, pending["action"] = pending["action"], None
+                    await call.mark(_MARK_PREFIX + action)  # comes back once everything said so far has played
                 if on_event is not None:
                     result = on_event(call, event)
                     if asyncio.iscoroutine(result):
