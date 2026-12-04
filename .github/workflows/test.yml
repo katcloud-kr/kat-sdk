@@ -11,4 +11,4 @@ jobs:
       - run: pip install opentelemetry-sdk && cd python && python -m unittest tests.test_voice_trace
       - uses: actions/setup-node@v4
         with: { node-version: "20" }
-      - run: cd node && node --test test/sdk.test.js test/routes.test.js test/voice.test.js test/voice-tools.test.js test/voice-pipeline.test.js test/voice-mcp.test.js test/voice-anthropic.test.js test/voice-trace.test.js
+      - run: cd node && node --test test/sdk.test.js test/routes.test.js test/voice.test.js test/voice-tools.test.js test/voice-pipeline.test.js test/voice-mcp.test.js test/voice-anthropic.test.js test/voice-trace.test.js test/voice-tts.test.js

@@ -264,6 +264,25 @@ export declare function anthropicChat(opts?: {
   client?: any;
 }): TextModel;
 
+/** Deepgram Aura; speech arrives as G.711 at 8 kHz. `model` picks the voice and language. */
+export declare function deepgramTts(opts: {
+  apiKey: string;
+  model?: string;
+  options?: Record<string, any>;
+  baseUrl?: string;
+}): TextToSpeech;
+
+/** Google Cloud Text-to-Speech in the call's codec; `voice` such as 'ko-KR-Chirp3-HD-Aoede'. */
+export declare function googleTts(opts: {
+  apiKey?: string;
+  accessToken?: string | (() => string | Promise<string>);
+  project?: string;
+  language?: string;
+  voice?: string;
+  options?: Record<string, any>;
+  url?: string;
+}): TextToSpeech;
+
 export declare function openaiTts(opts: {
   apiKey: string;
   model?: string;

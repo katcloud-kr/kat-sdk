@@ -212,6 +212,7 @@ export function openaiChat(opts) {
           slot.id = tc.id || slot.id;
           slot.name += tc.function?.name ?? '';
           slot.arguments += tc.function?.arguments ?? '';
+          if (tc.extra_content) slot.extra_content = tc.extra_content; // Gemini's thought signature: send it back as it came
         }
       }
       if (calls.size) yield ['tool_calls', [...calls.keys()].sort((a, b) => a - b).map((i) => calls.get(i))];
@@ -259,6 +260,84 @@ export function elevenlabsTts(opts) {
       const fmt = call.codec === 'PCMA' ? 'alaw_8000' : 'ulaw_8000';
       const url = `${baseUrl}/${encodeURIComponent(voiceId)}/stream?output_format=${fmt}`;
       yield* postStream(url, { 'xi-api-key': apiKey }, { text, model_id: model, ...options }, signal);
+    },
+  };
+}
+
+
+/** The samples of a WAV file, or the bytes as they are when there is no WAV header. */
+export function _stripWav(data) {
+  if (data.toString('latin1', 0, 4) !== 'RIFF' || data.toString('latin1', 8, 12) !== 'WAVE') return data;
+  let at = 12;
+  while (at + 8 <= data.length) {
+    const size = data.readUInt32LE(at + 4);
+    if (data.toString('latin1', at, at + 4) === 'data') return data.subarray(at + 8, at + 8 + size);
+    at += 8 + size + (size & 1);
+  }
+  return Buffer.alloc(0);
+}
+
+/**
+ * Text-to-speech with Deepgram Aura. Speech arrives as G.711 at 8 kHz, with no conversion.
+ * `model` picks the voice and its language; `options` adds query parameters.
+ * @param {{ apiKey: string, model?: string, options?: Record<string, any>, baseUrl?: string }} opts
+ */
+export function deepgramTts(opts) {
+  const { apiKey, model = 'aura-2-thalia-en', options } = opts;
+  const baseUrl = opts.baseUrl ?? 'https://api.deepgram.com/v1/speak';
+  return {
+    async *stream(text, call, signal) {
+      const query = new URLSearchParams({
+        model,
+        encoding: call.codec === 'PCMA' ? 'alaw' : 'mulaw',
+        sample_rate: '8000',
+        container: 'none',
+        ...Object.fromEntries(Object.entries(options ?? {}).map(([k, v]) => [k, String(v)])),
+      });
+      yield* postStream(`${baseUrl}?${query}`, { Authorization: `Token ${apiKey}` }, { text }, signal);
+    },
+  };
+}
+
+/**
+ * Text-to-speech with Google Cloud Text-to-Speech, in the call's G.711 codec at 8 kHz.
+ * Give either `apiKey` (a Google Cloud API key allowed to use the Text-to-Speech API) or `accessToken`: an
+ * OAuth token, or a function (may be async) returning a fresh one, e.g. from google-auth-library with a
+ * service account. `project` bills that project (x-goog-user-project), which user credentials need.
+ * `voice` is a voice name such
+ * as 'ko-KR-Chirp3-HD-Aoede' (the language's default voice when left out). `options` is merged into the
+ * request ({ audioConfig: { speakingRate: 1.1 } }). Each sentence comes back whole.
+ * @param {{ apiKey?: string, accessToken?: string | (() => string | Promise<string>), project?: string,
+ *   language?: string, voice?: string, options?: object, url?: string }} opts
+ */
+export function googleTts(opts) {
+  const { apiKey, language = 'ko-KR', voice, options } = opts;
+  const url = opts.url ?? 'https://texttospeech.googleapis.com/v1/text:synthesize';
+  if (!apiKey && opts.accessToken == null) throw new TypeError('googleTts needs apiKey or accessToken');
+  const auth = async () => {
+    const headers = opts.project ? { 'x-goog-user-project': opts.project } : {};
+    if (opts.accessToken == null) return { ...headers, 'X-Goog-Api-Key': apiKey };
+    const token = typeof opts.accessToken === 'function' ? await opts.accessToken() : opts.accessToken;
+    return { ...headers, Authorization: `Bearer ${token}` };
+  };
+  return {
+    async *stream(text, call, signal) {
+      const body = {
+        input: { text },
+        voice: { languageCode: language, ...(voice ? { name: voice } : {}) },
+        audioConfig: { audioEncoding: call.codec === 'PCMA' ? 'ALAW' : 'MULAW', sampleRateHertz: 8000 },
+      };
+      merge(body, options ?? {});
+      const chunks = [];
+      for await (const chunk of postStream(url, await auth(), body, signal)) chunks.push(chunk);
+      let content;
+      try {
+        content = JSON.parse(Buffer.concat(chunks).toString('utf8')).audioContent ?? '';
+      } catch {
+        throw new VoiceServiceError(200, Buffer.concat(chunks).toString('utf8'));
+      }
+      const audio = _stripWav(Buffer.from(content, 'base64'));
+      if (audio.length) yield audio;
     },
   };
 }
@@ -395,6 +474,7 @@ export function pipeline(opts) {
               id: tc.id,
               type: 'function',
               function: { name: tc.name, arguments: tc.arguments || '{}' },
+              ...(tc.extra_content ? { extra_content: tc.extra_content } : {}),
             }));
           }
           history.push(message);

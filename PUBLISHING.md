@@ -86,3 +86,9 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - OpenTelemetry: 선택 의존성(Python extra `katcloud[otel]`, Node 선택 peer `@opentelemetry/api`). 깔려 있으면 `katcloud.call` > `katcloud.turn` > `katcloud.tool` span. 전화번호·도구 인자·대화 내용은 span 에 넣지 않는다. 처리기는 통화 span 을 현재 span 으로 두고 돈다.
 - 코드: `katcloud/_voice_trace.py`, `node/voice-trace.js`. 도구 기록은 Toolbox 에 있어서 네 음성 모델 연결과 pipeline 모두에 적용된다. 차례 span·첫 응답 시간은 pipeline 만.
 - 시험: 가짜 부품으로 로그·span 구조 확인(Python 은 OpenTelemetry 있을 때와 없을 때, Node 는 임시 폴더에 OpenTelemetry 를 깔아 확인). CI 는 Python 만 opentelemetry-sdk 를 깔아 span 까지 본다.
+
+## 0.11.0 (2026-12-05) 메모
+
+- 음성 합성 부품 `deepgram_tts`(Aura REST `/v1/speak`, mulaw·alaw 8000, container=none), `google_tts`(Cloud TTS `text:synthesize`, MULAW·ALAW 8000, WAV 머리글 제거, `api_key` 또는 `access_token`+`project`).
+- 고침: `openai_chat` 이 도구 호출의 `extra_content`(Gemini OpenAI 호환 주소의 thought_signature)를 버려서, Gemini 글 모델로 도구를 쓰면 다음 요청이 400 이었다. 이제 대화 기록에 그대로 넣어 돌려준다. 12/5 실제 Gemini(gemini-flash-lite-latest)로 도구 호출 → 결과 → 답변 확인.
+- 시험: 두 합성 부품은 가짜 서버 단위 테스트만. Google TTS 실제 호출은 Gemini 키는 "API 키 미지원"으로, gcloud 사용자 토큰은 "quota project 필요"로 막혔고, 확인한 회사 GCP 프로젝트에는 TTS API 가 꺼져 있다(켜지 않음). Deepgram 은 키가 없다.
