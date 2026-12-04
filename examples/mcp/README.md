@@ -2,14 +2,14 @@
 
 Claude Code·Cursor 같은 MCP 클라이언트에서 API 키 하나로 KAT AI 발신을 도구로 씁니다.
 
-- 주소: `https://studio-gateway.zerocall.kr/mcp`
+- 주소: `https://api.katcloud.kr/mcp`
 - 전송: Streamable HTTP (세션 없음, JSON 응답). `GET`·`DELETE /mcp` 는 405
 - 인증: `x-api-key` 헤더
 
 ## Claude Code
 
 ```bash
-claude mcp add --transport http kat https://studio-gateway.zerocall.kr/mcp --header "x-api-key: <API 키>"
+claude mcp add --transport http kat https://api.katcloud.kr/mcp --header "x-api-key: <API 키>"
 ```
 
 ## Cursor
@@ -20,7 +20,7 @@ claude mcp add --transport http kat https://studio-gateway.zerocall.kr/mcp --hea
 {
   "mcpServers": {
     "kat": {
-      "url": "https://studio-gateway.zerocall.kr/mcp",
+      "url": "https://api.katcloud.kr/mcp",
       "headers": { "x-api-key": "<API 키>" }
     }
   }

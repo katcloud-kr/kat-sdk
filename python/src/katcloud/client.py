@@ -32,7 +32,7 @@ from .types import (
     WebhookTestResult,
 )
 
-DEFAULT_BASE_URL = "https://studio-gateway.zerocall.kr"
+DEFAULT_BASE_URL = "https://api.katcloud.kr"
 
 # (method, url, headers, body, timeout) -> (status, headers, body)
 Transport = Callable[[str, str, Dict[str, str], Optional[bytes], float], Tuple[int, Mapping[str, str], bytes]]
@@ -81,9 +81,9 @@ class Client:
         timeout: float = 30.0,
         transport: Optional[Transport] = None,
     ) -> None:
-        api_key = api_key or os.environ.get("KATCLOUD_API_KEY")
+        api_key = api_key or os.environ.get("KATCLOUD_API_KEY") or os.environ.get("KAT_API_KEY")
         if not api_key:
-            raise ValueError("api_key is required (or set KATCLOUD_API_KEY)")
+            raise ValueError("api_key is required (or set KATCLOUD_API_KEY or KAT_API_KEY)")
         self.api_key = api_key
         self.base_url = (base_url or os.environ.get("KATCLOUD_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
         self.timeout = timeout

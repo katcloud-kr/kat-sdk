@@ -21,3 +21,9 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 ## 4. 공개 후
 - [ ] katcloud.kr 개발자 메뉴(`src/data/nav.ts`)에 GitHub · npm · PyPI 링크 추가, `/docs/quickstart` 에 설치 한 줄(`npm i @katcloud/sdk`, `pip install katcloud`) 추가.
 - [ ] CLI 의 SDK 가져오기를 상대 경로에서 `@katcloud/sdk` 로 바꾸기(`cli/bin/kat.js` TODO).
+
+## 0.1.1 (2026-12-04) 메모
+
+- 기본 주소를 `https://api.katcloud.kr` 로 바꿨다. 환경 변수는 `KATCLOUD_API_KEY` 가 먼저이고 `KAT_API_KEY` 도 읽는다.
+- npm: 각 package.json 의 `private` 을 지웠고, CLI 는 `@katcloud/sdk` 를 의존성으로 쓴다(저장소 안에서는 루트 워크스페이스가 `node/` 로 잇는다).
+- npm 에 올리려면 npmjs.com 의 `katcloud` 조직, 저장소 비밀값 `NPM_TOKEN`, 저장소 변수 `PUBLISH_NPM=true` 가 있어야 한다. 셋이 갖춰지기 전에 Release 를 만들면 PyPI 에만 올라간다.
