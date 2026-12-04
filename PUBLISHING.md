@@ -87,6 +87,16 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - 코드: `katcloud/_voice_trace.py`, `node/voice-trace.js`. 도구 기록은 Toolbox 에 있어서 네 음성 모델 연결과 pipeline 모두에 적용된다. 차례 span·첫 응답 시간은 pipeline 만.
 - 시험: 가짜 부품으로 로그·span 구조 확인(Python 은 OpenTelemetry 있을 때와 없을 때, Node 는 임시 폴더에 OpenTelemetry 를 깔아 확인). CI 는 Python 만 opentelemetry-sdk 를 깔아 span 까지 본다.
 
+## 0.12.1 (2026-12-05) 메모
+
+- 고침: `deepgram_agent`(Node `deepgramAgent`)에서 "끊어 주세요" 하면 모델(기본 think `gpt-4o-mini`)이 "Goodbye!" 만 말하고 `hang_up` 을 부르지 않아 통화가 끝나지 않았다(실제 Deepgram 으로 두 번 재현). 글 모델은 말과 도구 호출을 한 차례에 같이 잘 안 한다.
+- 이제 pipeline 처럼 기본 제공 `hang_up`·`transfer_call` 이 필수 인자 `message`(마지막 말)를 받는다. 내가 같은 이름의 도구를 넣었으면 그 정의를 그대로 쓴다. 정의(`ACTION_SPECS`)는 `_voice_tools.py`·`voice.js` 로 옮겨 pipeline 과 같이 쓴다(`Toolbox.spoken_specs` / `spokenSpecs`).
+- 고객의 마지막 말(`ConversationText` role user) 뒤 에이전트가 아무 말도 안 하고(role assistant 없음) 도구를 부르면, 도구 응답 전에 `{"type": "InjectAgentMessage", "message": ...}` 로 그 말을 하게 한다. 그 말의 `ConversationText` 가 온 뒤의 `AgentAudioDone` 에서 mark 를 보낸다(그 전의 `AgentAudioDone` 은 건너뜀). `InjectionRefused` 가 오면 기다림을 풀고, 다음 `AgentAudioDone` 이나 8초 조용함 뒤에 끊는다.
+- 확인: 12/5 실제 Deepgram Voice Agent + 가짜 전화로 영업시간 도구 → "Please hang up now." → `hang_up({"message":"Goodbye!"})` → 인사 재생 → mark → SDK 가 스스로 끊음. Inject 는 거절되지 않았다.
+- 다른 연결: ElevenLabs 는 도구 정의가 에이전트 쪽이라 바꾸지 않았다. Gemini Live 는 말과 도구 호출을 같이 하고 실제로 확인되어 그대로. OpenAI Realtime 도 그대로.
+- README: Deepgram 음성 합성(Aura)에는 한국어 목소리가 없다(`/v1/models` 합성 언어 de·en·es·fr·it·ja·nl). 음성 인식은 한국어 지원. 한국어로 말하게 하려면 `speak=` 에 다른 회사 합성을 지정(어떤 설정이 되는지는 확인 안 함).
+- 시험: 가짜 Deepgram 으로 말없이 끊기(Inject → 다음 AgentAudioDone 뒤 mark → 끊김), 말한 뒤 끊기(Inject 없음), Inject 거절 뒤 끊기.
+
 ## 0.12.0 (2026-12-05) 메모
 
 - 키패드(DTMF): `dtmf=True`(Node `dtmf: true`, 기본 꺼짐)이면 네 음성 모델 연결과 pipeline 에 `send_dtmf` 도구(인자 `digits`)가 생긴다. 기존 `call.send_dtmf` 로 보내고, `0-9 * #` 만, 20자까지, 쉼표는 0.5초 쉼. 잘못된 글자는 보내지 않고 `error: ...` 를 모델에게 돌려준다. 누른 뒤에는 모델에게 말할 차례를 따로 주지 않는다(OpenAI 는 `response.create` 안 보냄, pipeline 은 다음 요청 안 함, 오류일 때만 줌). 로그·span 에는 키 개수만 남긴다(PIN 일 수 있어서).

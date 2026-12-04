@@ -29,6 +29,40 @@ TRANSFER = {
     ),
     "parameters": {"type": "object", "properties": {}},
 }
+
+
+def _spoken(name: str, description: str, what: str) -> Dict[str, Any]:
+    parameters = {"type": "object", "properties": {"message": {"type": "string", "description": what}}, "required": ["message"]}
+    return {"name": name, "description": description, "parameters": parameters}
+
+
+# For text models: they rarely put words and a tool call in one reply, so the last words travel inside the
+# tool call and the SDK speaks them when the model did not.
+ACTION_SPECS = {
+    "hang_up": _spoken(
+        "hang_up",
+        "End the phone call. Use it when the caller asks to hang up or the conversation is finished. "
+        "The call stays open until you call this.",
+        "A short goodbye, spoken to the caller before the call ends.",
+    ),
+    "transfer_call": _spoken(
+        "transfer_call",
+        "Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help.",
+        "What to tell the caller before connecting them, for example that you are putting them through.",
+    ),
+}
+
+
+def last_words(arguments: Any) -> str:
+    """The ``message`` argument of a hang_up / transfer_call call ("" when there is none)."""
+    try:
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        return str((arguments or {}).get("message") or "").strip()
+    except (ValueError, AttributeError):
+        return ""
+
+
 DTMF = {
     "name": "send_dtmf",
     "description": (
@@ -185,6 +219,11 @@ class Toolbox:
         own = [{k: s[k] for k in ("name", "description", "parameters")} for s in self.tools.values()]
         builtin = [dict(HANGUP if a == "hang_up" else TRANSFER) for a in self.actions if a not in self.tools]
         return own + builtin + ([dict(DTMF)] if self.dtmf else [])
+
+    @property
+    def spoken_specs(self) -> List[Dict[str, Any]]:
+        """Like :attr:`specs`, but the built-in hang_up / transfer_call take the last words as ``message``."""
+        return [dict(ACTION_SPECS[s["name"]]) if self.is_action(s["name"]) else s for s in self.specs]
 
     def knows(self, name: Any) -> bool:
         return name in self.tools or name in self.actions or (self.dtmf and name == "send_dtmf")

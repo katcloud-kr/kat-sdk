@@ -17,7 +17,7 @@ import urllib.parse
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import _ws
-from ._voice_tools import TRANSFER_FAILED, Toolbox, key_pressed
+from ._voice_tools import TRANSFER_FAILED, Toolbox, key_pressed, last_words
 
 OPENAI_API_URL = "https://api.openai.com/v1"
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
@@ -523,27 +523,6 @@ def _merge(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
     return base
 
 
-def _spoken(name: str, description: str, what: str) -> Dict[str, Any]:
-    parameters = {"type": "object", "properties": {"message": {"type": "string", "description": what}}, "required": ["message"]}
-    return {"name": name, "description": description, "parameters": parameters}
-
-
-# Text models rarely put words and a tool call in one reply, so the last words travel inside the tool call.
-_ACTION_SPECS = {
-    "hang_up": _spoken(
-        "hang_up",
-        "End the phone call. Use it when the caller asks to hang up or the conversation is finished. "
-        "The call stays open until you call this.",
-        "A short goodbye, spoken to the caller before the call ends.",
-    ),
-    "transfer_call": _spoken(
-        "transfer_call",
-        "Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help.",
-        "What to tell the caller before connecting them, for example that you are putting them through.",
-    ),
-}
-
-
 def _drop_unanswered_tool_calls(history: List[Dict[str, Any]]) -> None:
     """After an interruption: a reply whose tool calls did not all get results must not stay in the history."""
     for index in range(len(history) - 1, -1, -1):
@@ -585,7 +564,7 @@ def pipeline(
 
     async def handler(call: Any) -> None:
         toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
-        specs = [_ACTION_SPECS[spec["name"]] if toolbox.is_action(spec["name"]) else spec for spec in toolbox.specs]
+        specs = toolbox.spoken_specs
         history: List[Dict[str, Any]] = [{"role": "system", "content": instructions}]
         session = await stt.connect(call)
         current: Dict[str, Any] = {"task": None}
@@ -661,10 +640,7 @@ def pipeline(
                     for tc in tool_calls:
                         await notify({"type": "tool_call", "name": tc["name"], "arguments": tc["arguments"]})
                         if toolbox.is_action(tc["name"]) and not spoke:
-                            try:
-                                await speak(str(json.loads(tc["arguments"] or "{}").get("message") or ""))
-                            except ValueError:
-                                pass
+                            await speak(last_words(tc["arguments"]))
                         output = await toolbox.run(tc["name"], tc["arguments"])
                         history.append({"role": "tool", "tool_call_id": tc["id"], "content": output})
                         quiet = quiet and not toolbox.wants_reply(tc["name"], output)

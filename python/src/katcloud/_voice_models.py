@@ -10,7 +10,7 @@ import urllib.request
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from . import _ws
-from ._voice_tools import TRANSFER_FAILED, Toolbox, key_pressed
+from ._voice_tools import TRANSFER_FAILED, Toolbox, key_pressed, last_words
 
 GEMINI_LIVE_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -430,15 +430,29 @@ def deepgram_agent(
             config["agent"]["greeting"] = greeting
         toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
         if toolbox.specs:
-            config["agent"]["think"]["functions"] = toolbox.specs
+            # The think model is a text model: hang_up / transfer_call carry the last words (see pipeline).
+            config["agent"]["think"]["functions"] = toolbox.spoken_specs
         if settings:
             _merge(config, settings)
         ready = asyncio.Event()
+        # spoke: the agent said something since the caller's last words.
+        # goodbye: the last words the SDK asked the agent to say, until they have been spoken.
+        turn: Dict[str, Any] = {"spoke": False, "goodbye": None, "speaking": False}
 
         async def answer(fc: Dict[str, Any]) -> None:
             output = await toolbox.run(fc["name"], fc.get("arguments"))
             reply = {"type": "FunctionCallResponse", "id": fc.get("id"), "name": fc["name"], "content": output}
             await model_ws.send(_dumps(reply))
+
+        async def act(fc: Dict[str, Any]) -> None:
+            words = last_words(fc.get("arguments"))
+            if words and not turn["spoke"]:
+                # The model called hang_up / transfer_call without a word: have the agent say them first.
+                # The action waits for the AgentAudioDone that follows these words.
+                turn.update(goodbye=words, speaking=False)
+                toolbox.trace.event("saying the last words")
+                await model_ws.send(_dumps({"type": "InjectAgentMessage", "message": words}))
+            await answer(fc)
 
         async def phone_to_model() -> None:
             async for event in call:
@@ -469,15 +483,31 @@ def deepgram_agent(
                     ready.set()
                 elif kind == "UserStartedSpeaking":
                     await call.clear()
+                elif kind == "ConversationText":
+                    if event.get("role") == "user":
+                        turn["spoke"] = False
+                    elif event.get("role") == "assistant":
+                        turn["spoke"] = True
+                        if turn["goodbye"] and str(event.get("content") or "").strip() == turn["goodbye"]:
+                            turn["speaking"] = True
                 elif kind == "FunctionCallRequest":
                     for fc in event.get("functions") or []:
                         if fc.get("client_side", True) and toolbox.knows(fc.get("name")):
                             if toolbox.is_action(fc["name"]):
-                                await answer(fc)
+                                await act(fc)
                             else:
                                 toolbox.spawn(answer(fc))
+                elif kind == "InjectionRefused":
+                    if turn["goodbye"]:
+                        # Not said: act after the next turn ends, or once the line has been quiet for a while.
+                        toolbox.trace.event("last words refused", 30)
+                        turn.update(goodbye=None, speaking=False)
                 elif kind == "AgentAudioDone":
-                    await toolbox.turn_done()
+                    if turn["goodbye"] and not turn["speaking"]:
+                        pass  # the end of an earlier answer: wait for the last words
+                    else:
+                        turn.update(goodbye=None, speaking=False)
+                        await toolbox.turn_done()
                 await _notify(on_event, call, event)
 
         async def keep_alive() -> None:

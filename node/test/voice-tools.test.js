@@ -204,6 +204,83 @@ test('deepgramAgent: tools and transfer', async () => {
   assert.equal(JSON.parse(replies.find((m) => m.id === 'f1').content).status, '배송 완료');
   assert.equal(out.mark.mark.name, 'katcloud:transfer_call');
   assert.deepEqual(out.transfer.transfer, { targets: [{ number: '01011112222' }], onFail: 'resume' });
+  // the think model is a text model: the built-in actions carry the last words
+  assert.deepEqual(state.messages[0].agent.think.functions[1].parameters.required, ['message']);
+  assert.deepEqual(state.messages[0].agent.think.functions[0].parameters.required, ['order_id']);
+});
+
+/** The model calls hang_up after the caller's words; `spokeFirst`: the agent already answered. */
+async function deepgramHangUp(spokeFirst) {
+  const flags = {};
+  const { state, out } = await bridge(
+    async (ws, s) => {
+      await until(s, (m) => m.type === 'Settings');
+      const send = (m) => ws.send(JSON.stringify(m));
+      send({ type: 'SettingsApplied' });
+      send({ type: 'ConversationText', role: 'assistant', content: 'Hello.' });
+      send({ type: 'ConversationText', role: 'user', content: 'Please hang up now.' });
+      if (spokeFirst) send({ type: 'ConversationText', role: 'assistant', content: 'Bye now.' });
+      const fn = { id: 'h1', name: 'hang_up', arguments: '{"message":"Goodbye!"}', client_side: true };
+      send({ type: 'FunctionCallRequest', functions: [fn] });
+      await until(s, (m) => m.id === 'h1');
+      send({ type: 'AgentAudioDone' }); // the end of an earlier answer
+      await sleep(200);
+      flags.markEarly = Boolean(flags.markSeen);
+      if (!spokeFirst) {
+        send({ type: 'AgentStartedSpeaking' });
+        send({ type: 'ConversationText', role: 'assistant', content: 'Goodbye!' });
+        ws.send(Buffer.alloc(160, 0xff));
+        send({ type: 'AgentAudioDone' });
+      }
+    },
+    (url) => deepgramAgent({ apiKey: 'k', instructions: 'x', url }),
+    async (ws) => {
+      let msg;
+      do msg = await recvJson(ws);
+      while (msg.event !== 'mark');
+      flags.markSeen = true;
+      ws.send(JSON.stringify({ event: 'mark', streamSid: 'MZ1', mark: msg.mark }));
+      try {
+        while (true) await Promise.race([ws.recv(), sleep(3000).then(() => Promise.reject(new Error('not hung up')))]);
+      } catch (e) {
+        assert.ok(e instanceof WebSocketClosed, String(e));
+        return [msg.mark.name, e.code];
+      }
+    },
+  );
+  return { state, out, flags };
+}
+
+test('deepgramAgent: hang_up without words has the agent say them first', async () => {
+  const { state, out, flags } = await deepgramHangUp(false);
+  const kinds = state.messages.map((m) => m.type);
+  assert.deepEqual(state.messages[kinds.indexOf('InjectAgentMessage')], { type: 'InjectAgentMessage', message: 'Goodbye!' });
+  assert.ok(kinds.indexOf('InjectAgentMessage') < kinds.indexOf('FunctionCallResponse'));
+  assert.equal(flags.markEarly, false); // not after the AgentAudioDone of an earlier answer
+  assert.deepEqual(out, ['katcloud:hang_up', 1000]);
+});
+
+test('deepgramAgent: hang_up after the agent spoke says nothing more', async () => {
+  const { state, out } = await deepgramHangUp(true);
+  assert.ok(!state.messages.some((m) => m.type === 'InjectAgentMessage'));
+  assert.deepEqual(out, ['katcloud:hang_up', 1000]);
+});
+
+test('deepgramAgent: refused last words still hang up', async () => {
+  const { out } = await bridge(
+    async (ws, s) => {
+      await until(s, (m) => m.type === 'Settings');
+      ws.send(JSON.stringify({ type: 'SettingsApplied' }));
+      const fn = { id: 'h1', name: 'hang_up', arguments: '{"message":"Goodbye!"}', client_side: true };
+      ws.send(JSON.stringify({ type: 'FunctionCallRequest', functions: [fn] }));
+      await until(s, (m) => m.type === 'InjectAgentMessage');
+      ws.send(JSON.stringify({ type: 'InjectionRefused' }));
+      ws.send(JSON.stringify({ type: 'AgentAudioDone' }));
+    },
+    (url) => deepgramAgent({ apiKey: 'k', instructions: 'x', url }),
+    hungUpAfterMark,
+  );
+  assert.deepEqual(out, ['katcloud:hang_up', 1000]);
 });
 
 test('elevenlabsAgent: client tools, and the agent ending the call', async () => {

@@ -684,6 +684,37 @@ const TRANSFER_TOOL = {
     'Tell the caller you are connecting them first, in the same turn, then call this.',
   parameters: { type: 'object', properties: {} },
 };
+const spoken = (name, description, what) => ({
+  name,
+  description,
+  parameters: { type: 'object', properties: { message: { type: 'string', description: what } }, required: ['message'] },
+});
+// For text models: they rarely put words and a tool call in one reply, so the last words travel inside the
+// tool call and the SDK speaks them when the model did not.
+const ACTION_SPECS = {
+  hang_up: spoken(
+    'hang_up',
+    'End the phone call. Use it when the caller asks to hang up or the conversation is finished. ' +
+      'The call stays open until you call this.',
+    'A short goodbye, spoken to the caller before the call ends.',
+  ),
+  transfer_call: spoken(
+    'transfer_call',
+    'Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help.',
+    'What to tell the caller before connecting them, for example that you are putting them through.',
+  ),
+};
+
+/** The `message` argument of a hang_up / transfer_call call ('' when there is none). */
+function lastWords(args) {
+  try {
+    if (typeof args === 'string') args = args.trim() ? JSON.parse(args) : {};
+    return String(args?.message || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 const DTMF_TOOL = {
   name: 'send_dtmf',
   description:
@@ -746,6 +777,11 @@ class Toolbox {
     }));
     const builtin = this.actions.filter((a) => !this.tools.has(a)).map((a) => ({ ...(a === 'hang_up' ? HANGUP_TOOL : TRANSFER_TOOL) }));
     return [...own, ...builtin, ...(this.dtmf ? [{ ...DTMF_TOOL }] : [])];
+  }
+
+  /** Like `specs`, but the built-in hang_up / transfer_call take the last words as `message`. */
+  get spokenSpecs() {
+    return this.specs.map((s) => (this.isAction(s.name) ? { ...ACTION_SPECS[s.name] } : s));
   }
 
   knows(name) {
@@ -1217,13 +1253,27 @@ export function deepgramAgent(opts) {
       },
     };
     if (greeting) config.agent.greeting = greeting;
-    const specs = toolbox.specs;
-    if (specs.length) config.agent.think.functions = specs;
+    // The think model is a text model: hang_up / transfer_call carry the last words (see pipeline).
+    if (toolbox.specs.length) config.agent.think.functions = toolbox.spokenSpecs;
     if (settings) merge(config, settings);
     let ready = false;
+    // spoke: the agent said something since the caller's last words.
+    // goodbye: the last words the SDK asked the agent to say, until they have been spoken.
+    const turn = { spoke: false, goodbye: null, speaking: false };
     const answer = async (fc) => {
       const content = await toolbox.run(fc.name, fc.arguments);
       ws.send(JSON.stringify({ type: 'FunctionCallResponse', id: fc.id, name: fc.name, content }));
+    };
+    const act = async (fc) => {
+      const words = lastWords(fc.arguments);
+      if (words && !turn.spoke) {
+        // The model called hang_up / transfer_call without a word: have the agent say them first.
+        // The action waits for the AgentAudioDone that follows these words.
+        Object.assign(turn, { goodbye: words, speaking: false });
+        toolbox.trace.event('saying the last words');
+        ws.send(JSON.stringify({ type: 'InjectAgentMessage', message: words }));
+      }
+      await answer(fc);
     };
     ws.send(JSON.stringify(config));
     const timer = setInterval(() => ws.send(JSON.stringify({ type: 'KeepAlive' })), keepAliveMs);
@@ -1253,13 +1303,31 @@ export function deepgramAgent(opts) {
           if (!event) continue;
           if (event.type === 'SettingsApplied') ready = true;
           else if (event.type === 'UserStartedSpeaking') call.clear();
-          else if (event.type === 'FunctionCallRequest') {
+          else if (event.type === 'ConversationText') {
+            if (event.role === 'user') turn.spoke = false;
+            else if (event.role === 'assistant') {
+              turn.spoke = true;
+              if (turn.goodbye && String(event.content ?? '').trim() === turn.goodbye) turn.speaking = true;
+            }
+          } else if (event.type === 'FunctionCallRequest') {
             for (const fc of event.functions || []) {
               if (fc.client_side === false || !toolbox.knows(fc.name)) continue;
-              if (toolbox.isAction(fc.name)) await answer(fc);
+              if (toolbox.isAction(fc.name)) await act(fc);
               else detach(answer(fc));
             }
-          } else if (event.type === 'AgentAudioDone') toolbox.turnDone();
+          } else if (event.type === 'InjectionRefused') {
+            if (turn.goodbye) {
+              // Not said: act after the next turn ends, or once the line has been quiet for a while.
+              toolbox.trace.event('last words refused', {}, 'warn');
+              Object.assign(turn, { goodbye: null, speaking: false });
+            }
+          } else if (event.type === 'AgentAudioDone') {
+            // While the last words are on their way, an AgentAudioDone ends an earlier answer: keep waiting.
+            if (!turn.goodbye || turn.speaking) {
+              Object.assign(turn, { goodbye: null, speaking: false });
+              toolbox.turnDone();
+            }
+          }
           await onEvent?.(call, event);
         }
       },
@@ -1272,7 +1340,7 @@ export function deepgramAgent(opts) {
 }
 
 // Internals shared with voice-pipeline.js.
-export { Toolbox as _Toolbox, TRANSFER_FAILED as _TRANSFER_FAILED, keyPressed as _keyPressed };
+export { Toolbox as _Toolbox, TRANSFER_FAILED as _TRANSFER_FAILED, keyPressed as _keyPressed, lastWords as _lastWords };
 export {
   VoiceServiceError,
   deepgramStt,

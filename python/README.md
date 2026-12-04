@@ -164,6 +164,8 @@ handler = openai_realtime(
 - 끊기: 모델이 통화를 스스로 끊습니다(기본 켜짐, `hangup=False` 로 끔). 작별 인사가 다 재생된 뒤 끊습니다.
 - `transfer_to`: 받는 전화에서 모델이 사람에게 통화를 넘깁니다. 아무도 받지 않으면 모델에게 돌아옵니다.
 - ElevenLabs 는 도구 정의를 ElevenLabs 화면의 에이전트(client tool)에 두고, 여기서는 같은 이름의 함수가 실행만 합니다. 에이전트가 대화를 스스로 끝내면 마지막 말이 재생된 뒤 끊습니다.
+- Deepgram 과 조립형(pipeline)은 글 모델이 답하므로 `hang_up`·`transfer_call` 도구가 마지막 말(`message`)을 함께 받습니다. 모델이 말없이 도구만 부르면 SDK 가 그 말을 먼저 하게 한 뒤(Deepgram 은 `InjectAgentMessage`) 끊거나 넘깁니다.
+- Deepgram 음성 합성(`deepgram_tts`, `deepgram_agent` 의 기본 aura 목소리)에는 2026년 12월 현재 한국어 목소리가 없습니다(Deepgram `/v1/models` 의 합성 언어는 de, en, es, fr, it, ja, nl). Deepgram 음성 인식은 한국어를 지원합니다. `deepgram_agent` 로 한국어로 말하게 하려면 `speak=` 에 다른 회사의 음성 합성을 지정합니다.
 
 ### 키패드 번호 누르기
 
