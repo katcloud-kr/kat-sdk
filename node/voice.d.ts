@@ -118,6 +118,10 @@ export declare function openaiRealtime(opts: {
   session?: Record<string, any>;
   url?: string;
   onEvent?: OnEvent;
+  /** Let the model end the call with a `hang_up` tool (default true). */
+  hangup?: boolean;
+  /** Numbers the model may hand the call to (`transfer_call` tool, inbound calls only). */
+  transferTo?: TransferTarget[];
 }): CallHandler;
 
 export declare function geminiLive(opts: {

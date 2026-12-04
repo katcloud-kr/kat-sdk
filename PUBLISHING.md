@@ -51,3 +51,8 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - 음성 모델 연결 추가: `gemini_live`, `elevenlabs_agent`, `deepgram_agent` (Python `katcloud/_voice_models.py`).
 - Node 음성 기능 추가: `@katcloud/sdk/voice` (`node/voice.js`). 서버·통화 객체·G.711 변환·모델 연결 네 가지가 Python 과 같다. WebSocket 은 직접 구현(의존성 없음).
 - 시험: 가짜 통화·가짜 모델 서버를 붙인 단위 테스트. 실제 통화와 각 회사의 실제 키로는 아직 시험하지 않았다.
+
+## 0.5.1 (2026-12-04) 메모
+
+- `openai_realtime` / `openaiRealtime` 에 끊기(`hang_up`)와 사람에게 넘기기(`transfer_call`) 도구 추가. 모델의 말이 다 재생된 뒤(mark) 실행한다.
+- 12/4 실통화 시험: OpenAI gpt-realtime-2.1 로 Python·Node 각 한 통(대화·끼어들기 정상). 끊기는 실제 모델 + 가짜 전화로 확인, 넘기기는 단위 테스트만. Gemini·ElevenLabs·Deepgram 은 실제 키로 아직 시험하지 않았다.

@@ -661,6 +661,24 @@ function parse(raw) {
   }
 }
 
+const MARK_PREFIX = 'katcloud:';
+const HANGUP_TOOL = {
+  type: 'function',
+  name: 'hang_up',
+  description:
+    'End the phone call. Use it when the caller asks to hang up or the conversation is finished. ' +
+    'Say a short goodbye first, in the same turn, then call this.',
+  parameters: { type: 'object', properties: {} },
+};
+const TRANSFER_TOOL = {
+  type: 'function',
+  name: 'transfer_call',
+  description:
+    'Hand the call to a human staff member. Use it when the caller asks for a person or you cannot help. ' +
+    'Tell the caller you are connecting them first, in the same turn, then call this.',
+  parameters: { type: 'object', properties: {} },
+};
+
 const withQuery = (url, query) => `${url}${url.includes('?') ? '&' : '?'}${query}`;
 const g711ToPcm = (call, data) => (call.codec === 'PCMA' ? alawToPcm16(data) : ulawToPcm16(data));
 
@@ -680,11 +698,16 @@ async function run(modelWs, phoneToModel, modelToPhone, cleanup) {
 /**
  * Call handler: connect the caller to an OpenAI Realtime model. Audio passes straight through as G.711
  * and the model is cut off when the caller starts talking.
+ *
+ * `hangup` (default true) lets the model end the call with a `hang_up` tool, after its last words have
+ * played. `transferTo` lists numbers the model may hand the call to (`transfer_call` tool, inbound only).
  * @param {{ apiKey: string, instructions: string, model?: string, voice?: string, greeting?: string,
- *   session?: object, url?: string, onEvent?: (call: Call, event: any) => any }} opts
+ *   session?: object, url?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }> }} opts
  */
 export function openaiRealtime(opts) {
   const { apiKey, instructions, model = 'gpt-realtime-2.1', voice, greeting, session, onEvent } = opts;
+  const { hangup = true, transferTo } = opts;
   const url = opts.url ?? 'wss://api.openai.com/v1/realtime';
   return async (call) => {
     const fmt = call.codec === 'PCMA' ? 'audio/pcma' : 'audio/pcmu';
@@ -698,6 +721,11 @@ export function openaiRealtime(opts) {
     };
     if (voice) config.audio.output.voice = voice;
     if (session) merge(config, session);
+    const ownTools = [];
+    if (hangup) ownTools.push(HANGUP_TOOL);
+    if (transferTo?.length && call.direction !== 'outbound') ownTools.push(TRANSFER_TOOL);
+    if (ownTools.length) config.tools = [...(config.tools ?? []), ...ownTools];
+    let pending = null; // tool the model called; carried out once its words have played
     ws.send(JSON.stringify({ type: 'session.update', session: config }));
     if (greeting) {
       ws.send(
@@ -713,6 +741,22 @@ export function openaiRealtime(opts) {
         for await (const event of call) {
           if (event.type === 'media' && event.payload) {
             if (!ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: event.payload }))) return;
+          } else if (event.type === 'mark' && event.name === MARK_PREFIX + 'hang_up') {
+            return; // returning ends the handler, which hangs up
+          } else if (event.type === 'mark' && event.name === MARK_PREFIX + 'transfer_call') {
+            call.transfer(transferTo ?? [], { onFail: 'resume' });
+          } else if (event.type === 'transfer.failed') {
+            ws.send(
+              JSON.stringify({
+                type: 'conversation.item.create',
+                item: {
+                  type: 'message',
+                  role: 'user',
+                  content: [{ type: 'input_text', text: '(System: the transfer failed, nobody answered. Tell the caller.)' }],
+                },
+              }),
+            );
+            ws.send(JSON.stringify({ type: 'response.create' }));
           } else if (event.type === 'stop') return;
         }
       },
@@ -723,6 +767,21 @@ export function openaiRealtime(opts) {
           if (event.type === 'response.output_audio.delta' || event.type === 'response.audio.delta') {
             if (event.delta) call.sendAudioBase64(event.delta);
           } else if (event.type === 'input_audio_buffer.speech_started') call.clear();
+          else if (event.type === 'response.output_item.done') {
+            const item = event.item ?? {};
+            if (item.type === 'function_call' && (item.name === 'hang_up' || item.name === 'transfer_call')) {
+              pending = item.name;
+              ws.send(
+                JSON.stringify({
+                  type: 'conversation.item.create',
+                  item: { type: 'function_call_output', call_id: item.call_id, output: 'ok' },
+                }),
+              );
+            }
+          } else if (event.type === 'response.done' && pending) {
+            call.mark(MARK_PREFIX + pending); // comes back once everything said so far has played
+            pending = null;
+          }
           await onEvent?.(call, event);
         }
       },

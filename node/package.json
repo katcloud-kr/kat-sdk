@@ -1,6 +1,6 @@
 {
   "name": "@katcloud/sdk",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "KAT Cloud API SDK for Node.js (zero dependencies).",
   "type": "module",
   "main": "./index.js",

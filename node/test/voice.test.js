@@ -261,6 +261,7 @@ test('openaiRealtime', async () => {
         greeting: '안녕하세요',
         session: { audio: { input: { turn_detection: { type: 'semantic_vad' } } } },
         url,
+        hangup: false,
         onEvent: (call, event) => events.push(event.type),
       }),
     async (ws) => {
@@ -436,4 +437,60 @@ test('deepgramAgent', async () => {
   assert.ok(state.messages.includes(JSON.stringify({ type: 'KeepAlive' })));
   assert.equal(out[0].event, 'clear');
   assert.equal(out[1].media.payload, b64(fill(0x44)));
+});
+
+async function toolRun(tool, direction, options, drive) {
+  const start = structuredClone(START);
+  start.start.direction = direction;
+  return withFakeModel(
+    async (ws, s) => {
+      while (true) {
+        const msg = JSON.parse(await ws.recv());
+        s.messages.push(msg);
+        if (msg.type === 'input_audio_buffer.append' && !s.called) {
+          s.called = true;
+          ws.send(JSON.stringify({ type: 'response.output_audio.delta', delta: b64(fill(0x11)) }));
+          ws.send(JSON.stringify({ type: 'response.output_item.done', item: { type: 'function_call', name: tool, call_id: 'fc_1', arguments: '{}' } }));
+          ws.send(JSON.stringify({ type: 'response.done' }));
+        }
+      }
+    },
+    (url) => openaiRealtime({ apiKey: 'k', instructions: 'x', url, ...options }),
+    async (ws) => {
+      ws.send(media(fill(0x22)));
+      const out = [await recvJson(ws), await recvJson(ws)];
+      // KAT reports the mark once the model's words have played
+      ws.send(JSON.stringify({ event: 'mark', streamSid: 'MZ1', mark: { name: out[1].mark.name } }));
+      return { out, extra: await drive(ws) };
+    },
+    start,
+  );
+}
+
+test('openaiRealtime hang_up tool', async () => {
+  const { state, out } = await toolRun('hang_up', 'outbound', { transferTo: ['01011112222'] }, (ws) => closeCode(ws));
+  assert.deepEqual(state.messages[0].session.tools.map((t) => t.name), ['hang_up']); // no transfer on outbound
+  assert.equal(out.out[0].event, 'media');
+  assert.deepEqual(out.out[1], { event: 'mark', mark: { name: 'katcloud:hang_up' }, streamSid: 'MZ1' });
+  assert.ok(state.messages.some((m) => m.item?.type === 'function_call_output' && m.item.call_id === 'fc_1'));
+  assert.equal(out.extra, 1000); // the server hung up
+});
+
+test('openaiRealtime transfer_call tool', async () => {
+  const { state, out } = await toolRun(
+    'transfer_call',
+    'inbound',
+    { transferTo: ['01011112222'], session: { tools: [{ type: 'function', name: 'mine' }] } },
+    async (ws) => {
+      const transfer = await recvJson(ws);
+      ws.send(JSON.stringify({ event: 'transfer.failed', streamSid: 'MZ1', transfer: { reason: 'NO_TARGET_ANSWERED', resumed: true } }));
+      await sleep(200);
+      return transfer;
+    },
+  );
+  assert.deepEqual(state.messages[0].session.tools.map((t) => t.name), ['mine', 'hang_up', 'transfer_call']);
+  assert.equal(out.out[1].mark.name, 'katcloud:transfer_call');
+  assert.deepEqual(out.extra.transfer, { targets: [{ number: '01011112222' }], onFail: 'resume' });
+  assert.equal(state.messages.at(-1).type, 'response.create'); // the model is told the transfer failed
+  assert.ok(state.messages.at(-2).item.content[0].text.includes('transfer failed'));
 });

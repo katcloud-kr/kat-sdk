@@ -57,6 +57,8 @@ await new MediaStreamServer(
 ).start();
 ```
 
+`openaiRealtime` 은 모델이 통화를 스스로 끊을 수 있습니다(기본 켜짐, `hangup: false` 로 끔). `transferTo: ['01012345678']` 을 주면 받는 전화에서 모델이 사람에게 통화를 넘길 수 있습니다.
+
 ## 0.2.0 에서 늘어난 것
 
 공개 API 의 경로를 거의 모두 메서드로 부를 수 있습니다. 메서드 하나가 API 경로 하나입니다.
