@@ -249,6 +249,19 @@ export declare function openaiChat(opts: {
   headers?: Record<string, string>;
 }): TextModel;
 
+/**
+ * Claude, through the official `@anthropic-ai/sdk` package (install it next to this one).
+ * Without `apiKey` it reads ANTHROPIC_API_KEY. `effort` is 'low' unless set; null leaves it out.
+ */
+export declare function anthropicChat(opts?: {
+  apiKey?: string;
+  model?: string;
+  maxTokens?: number;
+  effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | null;
+  options?: Record<string, any>;
+  client?: any;
+}): TextModel;
+
 export declare function openaiTts(opts: {
   apiKey: string;
   model?: string;
