@@ -103,7 +103,7 @@ AI 발신 접수 본문은 [API 문서](https://katcloud.kr/docs/api)의 필드 
 
 ```bash
 cd python && python -m unittest discover -s tests
-cd node && node --test test/
+cd node && npm test
 ```
 
 ## 라이선스

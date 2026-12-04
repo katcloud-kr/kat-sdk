@@ -13,7 +13,8 @@ This module is the server side of that connection::
 
     MediaStreamServer(handle, port=8080, secret="whsec_...").run()
 
-To put a speech-to-speech model on the line, use a ready-made handler::
+To put a speech-to-speech model on the line, use a ready-made handler
+(``openai_realtime``, ``gemini_live``, ``elevenlabs_agent``, ``deepgram_agent``)::
 
     from katcloud.voice import MediaStreamServer, openai_realtime
 
@@ -42,6 +43,9 @@ __all__ = [
     "MediaStreamServer",
     "StreamEvent",
     "alaw_to_pcm16",
+    "deepgram_agent",
+    "elevenlabs_agent",
+    "gemini_live",
     "openai_realtime",
     "pcm16_to_alaw",
     "pcm16_to_ulaw",
@@ -179,6 +183,12 @@ def resample_pcm16(pcm: bytes, from_rate: int, to_rate: int) -> bytes:
     if sys.byteorder == "big":
         src.byteswap()
     n = len(src)
+    if from_rate % to_rate == 0 and n >= from_rate // to_rate:
+        k = from_rate // to_rate  # whole-number downsampling: average each group (less aliasing)
+        out = array.array("h", [sum(src[i : i + k]) // k for i in range(0, n - k + 1, k)])
+        if sys.byteorder == "big":
+            out.byteswap()
+        return out.tobytes()
     out_n = max(1, int(n * to_rate / from_rate))
     step = from_rate / to_rate
     out = array.array("h", bytes(2 * out_n))
@@ -639,3 +649,6 @@ def openai_realtime(
             await model_ws.close(1000)
 
     return handler
+
+
+from ._voice_models import deepgram_agent, elevenlabs_agent, gemini_live  # noqa: E402

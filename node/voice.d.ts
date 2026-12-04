@@ -1,0 +1,156 @@
+// Type declarations for @katcloud/sdk/voice
+import type { Server } from 'node:http';
+
+export declare const SAMPLE_RATE: 8000;
+export declare const FRAME_BYTES: 160;
+
+export declare class WebSocketClosed extends Error {
+  code: number;
+  constructor(code?: number);
+}
+
+export declare class WebSocketConnection {
+  closed: boolean;
+  closeCode: number | null;
+  /** Next message: string for text, Buffer for binary. Rejects with WebSocketClosed at the end. */
+  recv(): Promise<string | Buffer>;
+  /** Returns false when the connection is closed. */
+  send(message: string | Uint8Array): boolean;
+  close(code?: number): void;
+}
+
+export declare function connectWebSocket(
+  url: string,
+  opts?: { headers?: Record<string, string>; timeoutMs?: number; tls?: Record<string, any> },
+): Promise<WebSocketConnection>;
+
+export declare function createWebSocketServer(
+  opts: { tls?: Record<string, any>; check?: (req: any) => number | void },
+  onConnection: (ws: WebSocketConnection, req: any) => void,
+): Server;
+
+export declare function ulawToPcm16(data: Uint8Array): Buffer;
+export declare function pcm16ToUlaw(pcm: Uint8Array): Buffer;
+export declare function alawToPcm16(data: Uint8Array): Buffer;
+export declare function pcm16ToAlaw(pcm: Uint8Array): Buffer;
+export declare function resamplePcm16(pcm: Uint8Array, fromRate: number, toRate: number): Buffer;
+
+export type StreamEventType =
+  | 'media'
+  | 'dtmf'
+  | 'mark'
+  | 'transfer.ringing'
+  | 'transfer.answered'
+  | 'transfer.failed'
+  | 'stop'
+  | (string & {});
+
+export declare class StreamEvent {
+  type: StreamEventType;
+  /** The full message from KAT Cloud. */
+  data: Record<string, any>;
+  /** Base64 audio as received (`media` only). */
+  payload: string | null;
+  /** Caller audio for `media`: raw G.711 in the call's codec. */
+  readonly audio: Buffer;
+  readonly digit: string | null;
+  readonly name: string | null;
+}
+
+export type TransferTarget = string | { number: string; timeoutSec?: number };
+
+export declare class Call implements AsyncIterable<StreamEvent> {
+  start: Record<string, any>;
+  headers: Record<string, any>;
+  streamId: string;
+  callId: string;
+  accountId: string;
+  direction: 'inbound' | 'outbound' | null;
+  from: string | null;
+  to: string | null;
+  customParameters: Record<string, any>;
+  codec: 'PCMU' | 'PCMA';
+  ended: boolean;
+  readonly isTest: boolean;
+  [Symbol.asyncIterator](): AsyncIterator<StreamEvent>;
+  audio(): AsyncGenerator<Buffer>;
+  pcm16(): AsyncGenerator<Buffer>;
+  sendAudio(audio: Uint8Array): boolean;
+  sendAudioBase64(payload: string): boolean;
+  sendPcm16(pcm: Uint8Array, sampleRate?: number): boolean;
+  mark(name: string): boolean;
+  clear(): boolean;
+  sendDtmf(digits: string): boolean;
+  transfer(targets: TransferTarget | TransferTarget[], opts?: { onFail?: 'hangup' | 'resume' }): boolean;
+  hangup(): void;
+}
+
+export type CallHandler = (call: Call) => Promise<any> | any;
+
+export declare class MediaStreamServer {
+  port: number;
+  constructor(
+    handler: CallHandler,
+    opts?: {
+      host?: string;
+      port?: number;
+      path?: string;
+      /** Webhook signing secret (`whsec_...`). Unsigned connections are refused when set. */
+      secret?: string | string[];
+      toleranceSeconds?: number;
+      /** `{ key, cert }` to serve wss:// directly. */
+      tls?: Record<string, any>;
+      onError?: (error: any) => void;
+    },
+  );
+  start(): Promise<this>;
+  close(): Promise<void>;
+}
+
+type OnEvent = (call: Call, event: Record<string, any>) => any;
+
+export declare function openaiRealtime(opts: {
+  apiKey: string;
+  instructions: string;
+  model?: string;
+  voice?: string;
+  greeting?: string;
+  session?: Record<string, any>;
+  url?: string;
+  onEvent?: OnEvent;
+}): CallHandler;
+
+export declare function geminiLive(opts: {
+  apiKey: string;
+  instructions: string;
+  model?: string;
+  voice?: string;
+  greeting?: string;
+  setup?: Record<string, any>;
+  url?: string;
+  onEvent?: OnEvent;
+}): CallHandler;
+
+export declare function elevenlabsAgent(opts: {
+  agentId: string;
+  apiKey?: string;
+  instructions?: string;
+  greeting?: string;
+  init?: Record<string, any>;
+  url?: string;
+  signedUrlEndpoint?: string;
+  onEvent?: OnEvent;
+}): CallHandler;
+
+export declare function deepgramAgent(opts: {
+  apiKey: string;
+  instructions: string;
+  greeting?: string;
+  listen?: Record<string, any>;
+  think?: Record<string, any>;
+  speak?: Record<string, any>;
+  settings?: Record<string, any>;
+  url?: string;
+  keepAliveMs?: number;
+  onEvent?: OnEvent;
+}): CallHandler;

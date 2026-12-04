@@ -125,7 +125,25 @@ MediaStreamServer(
 ).run()
 ```
 
-`openai_realtime` 은 OpenAI Realtime API 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었고, 모델 이름은 `model=` 로, 세부 설정은 `session=` 으로 바꿉니다. 다른 음성 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.
+음성 모델 연결 처리기는 네 가지입니다. 모두 상대가 말을 시작하면 모델의 말을 끊습니다.
+
+| 처리기 | 붙는 곳 | 음성 |
+|---|---|---|
+| `openai_realtime(api_key, instructions, ...)` | OpenAI Realtime | G.711 그대로 |
+| `gemini_live(api_key, instructions, ...)` | Google Gemini Live | 16비트 PCM 으로 변환 |
+| `elevenlabs_agent(agent_id, api_key=None, ...)` | ElevenLabs 에이전트 | 에이전트 설정이 `ulaw_8000` 이면 그대로, PCM 이면 변환 |
+| `deepgram_agent(api_key, instructions, ...)` | Deepgram Voice Agent | G.711 그대로 |
+
+```python
+from katcloud.voice import MediaStreamServer, gemini_live
+
+MediaStreamServer(
+    gemini_live(api_key="...", instructions="당신은 병원 예약 상담원입니다.", greeting="안녕하세요, 예약 상담입니다."),
+    port=8080,
+).run()
+```
+
+각 처리기는 그 회사 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었습니다. 모델 이름과 세부 설정은 인자(`model`, `session`, `setup`, `init`, `settings`)로 바꾸고, `on_event(call, event)` 로 모델이 보내는 이벤트(대화 내용, 도구 호출)를 받습니다. 여기에 없는 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.
 
 ## 웹훅 서명 검증
 
