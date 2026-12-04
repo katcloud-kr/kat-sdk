@@ -1,0 +1,641 @@
+"""Voice agents on KAT Cloud media streams (standard library only).
+
+KAT Cloud connects a phone call to your server over WebSocket and exchanges the
+audio as G.711 8 kHz frames (docs: https://katcloud.kr/docs/api, "Media Stream").
+This module is the server side of that connection::
+
+    from katcloud.voice import MediaStreamServer
+
+    async def handle(call):
+        async for event in call:              # caller audio, keypad, marks
+            if event.type == "media":
+                await call.send_audio(event.audio)   # echo back
+
+    MediaStreamServer(handle, port=8080, secret="whsec_...").run()
+
+To put a speech-to-speech model on the line, use a ready-made handler::
+
+    from katcloud.voice import MediaStreamServer, openai_realtime
+
+    MediaStreamServer(
+        openai_realtime(api_key="sk-...", instructions="You are a clinic receptionist."),
+        port=8080,
+    ).run()
+
+KAT Cloud only connects to public ``wss://`` addresses. Either put this server
+behind a TLS proxy (nginx, a load balancer, a tunnel) or pass ``ssl=``.
+"""
+
+import array
+import asyncio
+import base64
+import json
+import sys
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
+from urllib.parse import urlsplit
+
+from . import _ws
+from .webhook import DEFAULT_TOLERANCE_SECONDS, SecretArg, verify_signature
+
+__all__ = [
+    "Call",
+    "MediaStreamServer",
+    "StreamEvent",
+    "alaw_to_pcm16",
+    "openai_realtime",
+    "pcm16_to_alaw",
+    "pcm16_to_ulaw",
+    "resample_pcm16",
+    "ulaw_to_pcm16",
+]
+
+FRAME_BYTES = 160  # 20 ms of G.711 at 8 kHz
+SAMPLE_RATE = 8000
+
+# ---------------------------------------------------------------- G.711
+
+
+def _ulaw2lin(u: int) -> int:
+    u = ~u & 0xFF
+    t = (((u & 0x0F) << 3) + 0x84) << ((u & 0x70) >> 4)
+    return (0x84 - t) if (u & 0x80) else (t - 0x84)
+
+
+def _lin2ulaw(s: int) -> int:
+    sign = 0
+    if s < 0:
+        sign = 0x80
+        s = -s
+    if s > 32635:
+        s = 32635
+    s += 0x84
+    exp = 7
+    mask = 0x4000
+    while exp > 0 and not (s & mask):
+        exp -= 1
+        mask >>= 1
+    return ~(sign | (exp << 4) | ((s >> (exp + 3)) & 0x0F)) & 0xFF
+
+
+def _alaw2lin(a: int) -> int:
+    a ^= 0x55
+    t = (a & 0x0F) << 4
+    seg = (a & 0x70) >> 4
+    if seg == 0:
+        t += 8
+    elif seg == 1:
+        t += 0x108
+    else:
+        t = (t + 0x108) << (seg - 1)
+    return t if (a & 0x80) else -t
+
+
+_ALAW_SEG_END = (0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF)
+
+
+def _lin2alaw(s: int) -> int:
+    if s >= 0:
+        mask = 0xD5
+    else:
+        mask = 0x55
+        s = -s - 1
+    s >>= 3
+    seg = 0
+    while seg < 8 and s > _ALAW_SEG_END[seg]:
+        seg += 1
+    if seg >= 8:
+        return 0x7F ^ mask
+    aval = seg << 4
+    aval |= ((s >> 1) if seg < 2 else (s >> seg)) & 0x0F
+    return aval ^ mask
+
+
+_tables: Dict[str, Any] = {}
+
+
+def _decode_table(name: str) -> List[int]:
+    key = "d" + name
+    if key not in _tables:
+        fn = _ulaw2lin if name == "u" else _alaw2lin
+        _tables[key] = [fn(i) for i in range(256)]
+    return _tables[key]
+
+
+def _encode_table(name: str) -> bytes:
+    key = "e" + name
+    if key not in _tables:
+        fn = _lin2ulaw if name == "u" else _lin2alaw
+        _tables[key] = bytes(fn(i - 32768) for i in range(65536))
+    return _tables[key]
+
+
+def _decode(data: bytes, name: str) -> bytes:
+    table = _decode_table(name)
+    out = array.array("h", [table[b] for b in data])
+    if sys.byteorder == "big":
+        out.byteswap()
+    return out.tobytes()
+
+
+def _encode(pcm: bytes, name: str) -> bytes:
+    table = _encode_table(name)
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) & ~1])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return bytes(table[s + 32768] for s in samples)
+
+
+def ulaw_to_pcm16(data: bytes) -> bytes:
+    """G.711 mu-law (PCMU) to 16-bit little-endian PCM."""
+    return _decode(data, "u")
+
+
+def pcm16_to_ulaw(pcm: bytes) -> bytes:
+    """16-bit little-endian PCM to G.711 mu-law (PCMU)."""
+    return _encode(pcm, "u")
+
+
+def alaw_to_pcm16(data: bytes) -> bytes:
+    """G.711 A-law (PCMA) to 16-bit little-endian PCM."""
+    return _decode(data, "a")
+
+
+def pcm16_to_alaw(pcm: bytes) -> bytes:
+    """16-bit little-endian PCM to G.711 A-law (PCMA)."""
+    return _encode(pcm, "a")
+
+
+def resample_pcm16(pcm: bytes, from_rate: int, to_rate: int) -> bytes:
+    """Change the sample rate of 16-bit mono PCM (linear interpolation).
+
+    Good enough for speech between 8, 16 and 24 kHz. Each call is independent,
+    so pass whole chunks rather than single samples.
+    """
+    if from_rate == to_rate or not pcm:
+        return pcm
+    src = array.array("h")
+    src.frombytes(pcm[: len(pcm) & ~1])
+    if sys.byteorder == "big":
+        src.byteswap()
+    n = len(src)
+    out_n = max(1, int(n * to_rate / from_rate))
+    step = from_rate / to_rate
+    out = array.array("h", bytes(2 * out_n))
+    last = n - 1
+    for i in range(out_n):
+        pos = i * step
+        j = int(pos)
+        if j >= last:
+            out[i] = src[last]
+        else:
+            frac = pos - j
+            out[i] = int(src[j] + (src[j + 1] - src[j]) * frac)
+    if sys.byteorder == "big":
+        out.byteswap()
+    return out.tobytes()
+
+
+# ---------------------------------------------------------------- call
+
+
+class StreamEvent:
+    """One message from KAT Cloud during a call.
+
+    ``type`` is ``media``, ``dtmf``, ``mark``, ``transfer.ringing``,
+    ``transfer.answered``, ``transfer.failed`` or ``stop``. ``audio`` holds the
+    caller's audio for ``media`` (raw G.711 in the call's codec), ``digit`` the
+    key for ``dtmf``, ``name`` the mark name. ``data`` is the full message.
+    """
+
+    __slots__ = ("type", "data", "payload")
+
+    def __init__(self, type: str, data: Dict[str, Any], payload: Optional[str] = None) -> None:
+        self.type = type
+        self.data = data
+        self.payload = payload  # base64 audio as received
+
+    @property
+    def audio(self) -> bytes:
+        return base64.b64decode(self.payload) if self.payload else b""
+
+    @property
+    def digit(self) -> Optional[str]:
+        return (self.data.get("dtmf") or {}).get("digit")
+
+    @property
+    def name(self) -> Optional[str]:
+        return (self.data.get("mark") or {}).get("name")
+
+    def __repr__(self) -> str:
+        return "StreamEvent(%r)" % self.type
+
+
+_END = object()
+
+
+class Call:
+    """A phone call connected to your server. Created by :class:`MediaStreamServer`."""
+
+    def __init__(self, ws: "_ws.WebSocket", start: Dict[str, Any], headers: Dict[str, str]) -> None:
+        self._ws = ws
+        self._queue: "asyncio.Queue[Any]" = asyncio.Queue()
+        self._pending_media = 0
+        self.start: Dict[str, Any] = start
+        self.headers = headers
+        self.stream_id: str = start.get("streamId") or start.get("streamSid") or ""
+        self.call_id: str = start.get("callId") or start.get("callSid") or ""
+        self.account_id: str = start.get("accountId") or start.get("accountSid") or ""
+        self.direction: Optional[str] = start.get("direction")
+        self.from_number: Optional[str] = start.get("from")
+        self.to_number: Optional[str] = start.get("to")
+        self.custom_parameters: Dict[str, Any] = start.get("customParameters") or {}
+        encoding = (start.get("mediaFormat") or {}).get("encoding") or "audio/x-mulaw"
+        self.codec: str = "PCMA" if "alaw" in encoding else "PCMU"
+        self.ended = False
+
+    @property
+    def is_test(self) -> bool:
+        """True for the console's connection test (no real caller)."""
+        return bool(self.custom_parameters.get("isTest"))
+
+    # ---- receiving
+
+    def _push(self, event: Any) -> None:
+        if isinstance(event, StreamEvent) and event.type == "media":
+            if self._pending_media >= 500:  # 10 s behind: drop instead of growing
+                return
+            self._pending_media += 1
+        self._queue.put_nowait(event)
+
+    def __aiter__(self) -> AsyncIterator[StreamEvent]:
+        return self._events()
+
+    async def _events(self) -> AsyncIterator[StreamEvent]:
+        while True:
+            event = await self._queue.get()
+            if event is _END:
+                self._queue.put_nowait(_END)
+                return
+            if event.type == "media":
+                self._pending_media -= 1
+            yield event
+
+    async def audio(self) -> AsyncIterator[bytes]:
+        """Just the caller's audio chunks (raw G.711, 160 bytes per 20 ms)."""
+        async for event in self:
+            if event.type == "media":
+                yield event.audio
+
+    async def pcm16(self) -> AsyncIterator[bytes]:
+        """The caller's audio as 16-bit little-endian PCM, 8 kHz mono."""
+        decode = alaw_to_pcm16 if self.codec == "PCMA" else ulaw_to_pcm16
+        async for chunk in self.audio():
+            yield decode(chunk)
+
+    # ---- sending
+
+    async def _send(self, message: Dict[str, Any]) -> bool:
+        if self.ended or self._ws.closed:
+            return False
+        message["streamSid"] = self.stream_id
+        try:
+            await self._ws.send(json.dumps(message, separators=(",", ":")))
+            return True
+        except _ws.WebSocketClosed:
+            return False
+
+    async def send_audio(self, audio: bytes) -> bool:
+        """Play audio to the caller. Raw G.711 in the call's codec (``call.codec``)."""
+        return await self.send_audio_base64(base64.b64encode(audio).decode("ascii"))
+
+    async def send_audio_base64(self, payload: str) -> bool:
+        return await self._send({"event": "media", "media": {"payload": payload}})
+
+    async def send_pcm16(self, pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bool:
+        """Play 16-bit little-endian mono PCM to the caller (resampled to 8 kHz if needed)."""
+        if sample_rate != SAMPLE_RATE:
+            pcm = resample_pcm16(pcm, sample_rate, SAMPLE_RATE)
+        encode = pcm16_to_alaw if self.codec == "PCMA" else pcm16_to_ulaw
+        return await self.send_audio(encode(pcm))
+
+    async def mark(self, name: str) -> bool:
+        """Ask for a ``mark`` event when everything sent so far has been played."""
+        return await self._send({"event": "mark", "mark": {"name": name}})
+
+    async def clear(self) -> bool:
+        """Barge-in: drop audio that has not been played yet."""
+        return await self._send({"event": "clear"})
+
+    async def send_dtmf(self, digits: str) -> bool:
+        """Press keypad keys (``0-9``, ``*``, ``#``) toward the caller."""
+        ok = True
+        for d in str(digits):
+            ok = await self._send({"event": "dtmf", "dtmf": {"digit": d}}) and ok
+        return ok
+
+    async def transfer(self, *numbers: Any, on_fail: str = "hangup") -> bool:
+        """Hand the call to a person (inbound calls only).
+
+        ``numbers`` are phone numbers or ``{"number": ..., "timeoutSec": ...}``;
+        they are tried in order. ``on_fail="resume"`` returns to this stream when
+        nobody answers. Progress arrives as ``transfer.*`` events.
+        """
+        targets = [n if isinstance(n, dict) else {"number": str(n)} for n in numbers]
+        return await self._send({"event": "transfer", "transfer": {"targets": targets, "onFail": on_fail}})
+
+    async def hangup(self) -> None:
+        """End the call (closes the stream)."""
+        self.ended = True
+        await self._ws.close(1000)
+
+
+Handler = Callable[[Call], Awaitable[Any]]
+
+# ---------------------------------------------------------------- server
+
+
+class MediaStreamServer:
+    """WebSocket server that KAT Cloud connects to for each call.
+
+    ``handler(call)`` is awaited once per call, after the audio is connected.
+    When it returns, the call is hung up. Use this server's public ``wss://``
+    address as ``streamUrl`` (outbound call, or a number's inbound setting).
+
+    ``secret``: webhook signing secret (``whsec_...``). When given, connections
+    without a valid KAT Cloud signature are refused. Recommended in production.
+    ``path``: accept only this path (for example ``"/stream"``).
+    ``ssl``: an ``ssl.SSLContext`` to serve ``wss://`` directly.
+    """
+
+    def __init__(
+        self,
+        handler: Handler,
+        *,
+        host: str = "0.0.0.0",
+        port: int = 8080,
+        path: Optional[str] = None,
+        secret: Optional[SecretArg] = None,
+        tolerance_seconds: int = DEFAULT_TOLERANCE_SECONDS,
+        ssl: Any = None,
+        on_error: Optional[Callable[[BaseException], Any]] = None,
+    ) -> None:
+        self.handler = handler
+        self.host = host
+        self.port = port
+        self.path = path
+        self.secret = secret
+        self.tolerance_seconds = tolerance_seconds
+        self.ssl = ssl
+        self.on_error = on_error
+        self._server: Optional[asyncio.AbstractServer] = None
+        self._tasks: "set[asyncio.Task[Any]]" = set()
+
+    async def start(self) -> "MediaStreamServer":
+        self._server = await asyncio.start_server(self._connection, self.host, self.port, ssl=self.ssl)
+        sockets = self._server.sockets or []
+        if sockets:
+            self.port = sockets[0].getsockname()[1]
+        return self
+
+    async def serve_forever(self) -> None:
+        if self._server is None:
+            await self.start()
+        assert self._server is not None
+        await self._server.serve_forever()
+
+    def run(self) -> None:
+        """Start and block until interrupted."""
+        try:
+            asyncio.run(self.serve_forever())
+        except KeyboardInterrupt:
+            pass
+
+    async def close(self) -> None:
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def __aenter__(self) -> "MediaStreamServer":
+        return await self.start()
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    def _report(self, error: BaseException) -> None:
+        if self.on_error is not None:
+            try:
+                self.on_error(error)
+            except Exception:
+                pass
+
+    def _signed(self, headers: Dict[str, str]) -> bool:
+        signed_text = "%s.%s" % (headers.get("x-kat-call-id", ""), headers.get("x-kat-stream-id", ""))
+        return verify_signature(
+            signed_text.encode("utf-8"),
+            headers.get("x-webhook-timestamp"),
+            headers.get("x-webhook-signature"),
+            self.secret,  # type: ignore[arg-type]
+            tolerance_seconds=self.tolerance_seconds,
+        )
+
+    async def _connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._tasks.add(task)
+        try:
+            await self._serve_one(reader, writer)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # never let one call take the server down
+            self._report(e)
+        finally:
+            if task is not None:
+                self._tasks.discard(task)
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _serve_one(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            target, headers = await asyncio.wait_for(_ws.read_request(reader), 10)
+        except (_ws.HandshakeError, asyncio.TimeoutError):
+            await _ws.reject(writer, 400, "Bad Request")
+            return
+        if self.path is not None and urlsplit(target).path != self.path:
+            await _ws.reject(writer, 404, "Not Found")
+            return
+        if self.secret and not self._signed(headers):
+            await _ws.reject(writer, 401, "Unauthorized")
+            return
+        ws = await _ws.accept(reader, writer, headers)
+        call: Optional[Call] = None
+        handler_task: Optional["asyncio.Task[Any]"] = None
+
+        async def run_handler(c: Call) -> None:
+            try:
+                await self.handler(c)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self._report(e)
+            finally:
+                c.ended = True
+                await ws.close(1000)
+
+        try:
+            while True:
+                try:
+                    raw = await ws.recv()
+                except _ws.WebSocketClosed:
+                    break
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                kind = msg.get("event")
+                if kind == "start" and call is None:
+                    call = Call(ws, msg.get("start") or {}, headers)
+                    if not call.stream_id:
+                        call.stream_id = msg.get("streamSid") or ""
+                    handler_task = asyncio.ensure_future(run_handler(call))
+                elif call is None or not isinstance(kind, str):
+                    continue
+                elif kind == "media":
+                    media = msg.get("media") or {}
+                    call._push(StreamEvent("media", msg, media.get("payload")))
+                elif kind == "stop":
+                    call._push(StreamEvent("stop", msg))
+                    break
+                elif kind != "connected":
+                    call._push(StreamEvent(kind, msg))
+        finally:
+            if call is not None:
+                call.ended = True
+                call._push(_END)
+            if handler_task is not None:
+                try:
+                    await handler_task
+                except asyncio.CancelledError:
+                    handler_task.cancel()
+                    raise
+            await ws.close(1000)
+
+
+# ---------------------------------------------------------------- speech-to-speech bridge
+
+OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
+
+
+def _merge(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
+    for k, v in extra.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _merge(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
+def openai_realtime(
+    *,
+    api_key: str,
+    instructions: str,
+    model: str = "gpt-realtime-2.1",
+    voice: Optional[str] = None,
+    greeting: Optional[str] = None,
+    session: Optional[Dict[str, Any]] = None,
+    url: str = OPENAI_REALTIME_URL,
+    on_event: Optional[Callable[[Call, Dict[str, Any]], Any]] = None,
+    ssl: Any = None,
+) -> Handler:
+    """A call handler that connects the caller to an OpenAI Realtime model.
+
+    Audio passes straight through as G.711 in both directions (no transcoding),
+    and the model's speech is cut off when the caller starts talking.
+
+    ``greeting``: what the model should say first. Without it the model waits
+    for the caller to speak. ``session``: extra fields merged into the
+    ``session.update`` message (tools, turn detection, and so on).
+    ``on_event(call, event)``: called for every event from the model, for
+    logging, transcripts or tool calls.
+    """
+
+    async def handler(call: Call) -> None:
+        fmt = "audio/pcma" if call.codec == "PCMA" else "audio/pcmu"
+        model_ws = await _ws.connect(
+            "%s%smodel=%s" % (url, "&" if "?" in url else "?", model),
+            headers={"Authorization": "Bearer " + api_key},
+            ssl=ssl,
+        )
+        config: Dict[str, Any] = {
+            "type": "realtime",
+            "instructions": instructions,
+            "audio": {"input": {"format": {"type": fmt}}, "output": {"format": {"type": fmt}}},
+        }
+        if voice:
+            config["audio"]["output"]["voice"] = voice
+        if session:
+            _merge(config, session)
+
+        async def send(message: Dict[str, Any]) -> None:
+            await model_ws.send(json.dumps(message, separators=(",", ":")))
+
+        async def phone_to_model() -> None:
+            async for event in call:
+                if event.type == "media" and event.payload:
+                    await send({"type": "input_audio_buffer.append", "audio": event.payload})
+                elif event.type == "stop":
+                    return
+
+        async def model_to_phone() -> None:
+            while True:
+                raw = await model_ws.recv()
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    event = json.loads(raw)
+                except ValueError:
+                    continue
+                kind = event.get("type")
+                if kind in ("response.output_audio.delta", "response.audio.delta"):
+                    if event.get("delta"):
+                        await call.send_audio_base64(event["delta"])
+                elif kind == "input_audio_buffer.speech_started":
+                    await call.clear()
+                if on_event is not None:
+                    result = on_event(call, event)
+                    if asyncio.iscoroutine(result):
+                        await result
+
+        try:
+            await send({"type": "session.update", "session": config})
+            if greeting:
+                await send(
+                    {
+                        "type": "response.create",
+                        "response": {"instructions": "Greet the caller by saying exactly: " + greeting},
+                    }
+                )
+            tasks = [asyncio.ensure_future(phone_to_model()), asyncio.ensure_future(model_to_phone())]
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for t in done:
+                error = t.exception()
+                if error is not None and not isinstance(error, _ws.WebSocketClosed):
+                    raise error
+        finally:
+            await model_ws.close(1000)
+
+    return handler

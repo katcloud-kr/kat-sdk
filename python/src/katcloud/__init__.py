@@ -1,6 +1,6 @@
 """KAT Cloud (한국에이아이통신) Python SDK. Docs: https://katcloud.kr/docs/api"""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from .aio import AsyncClient  # noqa: E402
 from .client import DEFAULT_BASE_URL, Client, urllib_transport  # noqa: E402

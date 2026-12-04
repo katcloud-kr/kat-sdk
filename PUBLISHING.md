@@ -39,3 +39,9 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 
 - Python `AsyncClient` 추가. `Client` 의 공개 메서드를 그대로 코루틴으로 내보내고, 요청은 작업 스레드에서 돈다(의존성 없음).
 - Node 는 원래 Promise 라 바뀐 것이 없고 버전만 맞췄다.
+
+## 0.4.0 (2026-12-04) 메모
+
+- Python `katcloud.voice` 추가: 미디어 스트림 WebSocket 서버(`MediaStreamServer`), 통화 객체(`Call`), G.711 변환, OpenAI Realtime 연결 처리기(`openai_realtime`). 의존성 없음(WebSocket 은 `katcloud/_ws.py` 에 직접 구현).
+- 시험: 가짜 통화·가짜 모델 서버를 붙인 단위 테스트. 실제 통화와 실제 OpenAI 키로는 아직 시험하지 않았다.
+- Node 는 버전만 맞췄다.

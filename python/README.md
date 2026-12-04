@@ -84,6 +84,49 @@ asyncio.run(main())
 
 통화 이벤트 조회(`list_call_events`)에는 AI 발신 요청 ID 가 아니라 통화 기록 ID(`callHistoryId`)를 넣습니다.
 
+## 음성 에이전트 만들기
+
+KAT Cloud 미디어 스트림은 통화 음성을 WebSocket 으로 내 서버에 이어 줍니다. `katcloud.voice` 는 그 서버 쪽을 대신 처리합니다. 추가 설치 없이 표준 라이브러리만 씁니다.
+
+```python
+from katcloud.voice import MediaStreamServer
+
+async def handle(call):
+    print(call.direction, call.from_number, call.to_number)
+    async for event in call:
+        if event.type == "media":
+            await call.send_audio(event.audio)      # 들은 소리를 그대로 돌려줍니다
+        elif event.type == "dtmf":
+            print("누른 키", event.digit)
+
+MediaStreamServer(handle, port=8080, secret="whsec_...").run()
+```
+
+- 받는 것: `media`(상대 음성, G.711 8kHz, 20ms 에 160바이트), `dtmf`, `mark`, `transfer.*`, `stop`
+- 보내는 것: `call.send_audio(bytes)`, `call.send_pcm16(pcm, sample_rate)`, `call.mark(name)`, `call.clear()`(끼어들기), `call.send_dtmf("1#")`, `call.transfer("01012345678", on_fail="resume")`, `call.hangup()`
+- 음성 변환: `ulaw_to_pcm16`, `pcm16_to_ulaw`, `alaw_to_pcm16`, `pcm16_to_alaw`, `resample_pcm16`
+- `handle` 이 끝나면 전화를 끊습니다. `secret` 을 넣으면 KAT Cloud 서명이 없는 접속은 거절합니다.
+
+KAT Cloud 는 공인 `wss://` 주소로만 접속합니다. 이 서버 앞에 TLS 를 처리하는 프록시(nginx, 로드밸런서, 터널)를 두거나 `ssl=` 에 인증서를 넣습니다. 그 주소를 발신(`create_media_stream_call` 의 `streamUrl`)이나 번호의 수신 설정에 넣으면 됩니다.
+
+음성 모델을 바로 붙이는 처리기도 들어 있습니다. 통화 음성을 변환 없이 그대로 주고받고, 상대가 말을 시작하면 모델의 말을 끊습니다.
+
+```python
+from katcloud.voice import MediaStreamServer, openai_realtime
+
+MediaStreamServer(
+    openai_realtime(
+        api_key="sk-...",
+        instructions="당신은 병원 예약 상담원입니다. 짧고 공손하게 답합니다.",
+        greeting="안녕하세요, 예약 상담입니다. 무엇을 도와드릴까요?",
+    ),
+    port=8080,
+    secret="whsec_...",
+).run()
+```
+
+`openai_realtime` 은 OpenAI Realtime API 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었고, 모델 이름은 `model=` 로, 세부 설정은 `session=` 으로 바꿉니다. 다른 음성 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.
+
 ## 웹훅 서명 검증
 
 ```python
