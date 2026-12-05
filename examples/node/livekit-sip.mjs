@@ -33,6 +33,10 @@ const { SIPTransport } = protocol;
 const KAT_SIP_HOST = 'pbx.zerocall.kr'; // KAT Cloud 문서: 내 SIP 서버가 KAT Cloud 로 걸 때 TLS 5061
 const PEER_TRANSPORT = process.env.KAT_PEER_TRANSPORT ?? 'TCP'; // KAT -> LiveKit 수신: TLS·TCP·UDP
 const PEER_PORT = Number(process.env.KAT_PEER_PORT ?? 5060);
+// KAT 트렁크는 허용 IP 가 하나 이상 있어야 만들어집니다. LiveKit Cloud 의 SIP 고정 IP 대역
+// (https://docs.livekit.io/deploy/admin/regions/endpoints.md 「Static IPs」). 직접 운영하는 LiveKit 이면
+// KAT_ALLOWED_CIDRS 에 쉼표로 적습니다
+const ALLOWED_CIDRS = (process.env.KAT_ALLOWED_CIDRS ?? '143.223.88.0/21,161.115.160.0/19,153.57.128.0/18').split(',');
 
 const { LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, LIVEKIT_AGENT_NAME: agent } = process.env;
 const sip = () => new SipClient(LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET);
@@ -74,7 +78,7 @@ async function inbound(groupId, number) {
     await kat.updateSipTrunk(groupId, existing.id, peer);
     console.log('KAT SIP 트렁크 고침:', existing.id);
   } else {
-    const created = await kat.createSipTrunk(groupId, { name: 'LiveKit', allowedCidrs: [], ...peer });
+    const created = await kat.createSipTrunk(groupId, { name: 'LiveKit', allowedCidrs: ALLOWED_CIDRS, ...peer });
     console.log('KAT SIP 트렁크 만듦:', created.id, '(발신 계정이 필요하면 outbound --reissue)');
   }
   try {
@@ -96,7 +100,7 @@ async function outbound(groupId, number, reissue) {
   }
   const cred = existing
     ? await kat.reissueSipTrunkCredential(groupId, existing.id)
-    : await kat.createSipTrunk(groupId, { name: 'LiveKit', allowedCidrs: [] });
+    : await kat.createSipTrunk(groupId, { name: 'LiveKit', allowedCidrs: ALLOWED_CIDRS });
   const trunk = await sip().createSipOutboundTrunk(`KAT Cloud ${number}`, KAT_SIP_HOST, [e164(number)], {
     transport: SIPTransport.SIP_TRANSPORT_TLS,
     authUsername: cred.sipUsername,

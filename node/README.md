@@ -170,7 +170,9 @@ LiveKit Agents 로 만든 에이전트에 KAT Cloud 070 번호를 SIP 트렁크�
 - 거는 전화(`outbound <groupId> <070번호>`): KAT 트렁크 계정으로 LiveKit 발신 트렁크(주소 `pbx.zerocall.kr`, TLS)를 만듭니다. 트렁크가 이미 있으면 비밀번호를 다시 받아야 하므로 `--reissue` 를 붙입니다(옛 비밀번호는 바로 무효).
 - 걸기(`call <발신 트렁크 ID> <받는 번호>`): 에이전트를 새 방에 배정하고, LiveKit 이 그 방으로 전화를 겁니다.
 - 방화벽·주소는 KAT Cloud 문서(콘솔 사용법의 SIP 트렁크 연결)를 따릅니다: SIP 신호는 `pbx.zerocall.kr`(TLS 5061), 음성은 문서의 미디어 IP 와 UDP 10000–40000.
-- 확인한 것: KAT 쪽 트렁크·받는 곳 API 와 값(공개 문서), LiveKit 쪽 API 이름(LiveKit 문서와 공개 SDK 소스). 확인하지 못한 것: LiveKit 이 KAT 의 전화를 받을 전송·포트(예제 기본 TCP 5060, `KAT_PEER_TRANSPORT`·`KAT_PEER_PORT` 로 바꿈)와 음성 암호화(SRTP) 필요 여부. 실제 LiveKit 프로젝트로 건 시험은 하지 않았습니다.
+- 확인한 것: Python 예제(`examples/python/livekit_sip.py`)로 실제 LiveKit Cloud 프로젝트와 KAT 070 번호를 이어 받는 전화·거는 전화를 모두 시험했습니다(2026-12-05, 양방향 음성 확인). 이 Node 예제는 같은 순서·값을 쓰지만 실제로 돌려 보지는 않았습니다. 받는 전화는 예제 기본값(TCP 5060)으로 들어왔고, 음성 암호화(SRTP)는 따로 켜지 않아도 됐습니다.
+- 허용 IP: KAT 트렁크는 허용 IP 가 하나 이상 있어야 만들어집니다. 예제는 LiveKit Cloud 의 SIP 고정 IP 대역(143.223.88.0/21, 161.115.160.0/19, 153.57.128.0/18, [LiveKit 문서](https://docs.livekit.io/deploy/admin/regions/endpoints.md) 「Static IPs」)을 넣습니다. 직접 운영하는 LiveKit 이면 `KAT_ALLOWED_CIDRS` 에 쉼표로 적습니다.
+- 번호별 받는 곳: 번호별 받는 곳 저장이 아직 열리지 않은 계정에서는 `503 KC160` 이 나옵니다. 이때는 트렁크의 `inboundEnabled` 를 켜면 받는 곳을 정하지 않은 번호가 모두 이 트렁크로 갑니다(에이전트를 배정한 번호도 넘어갈 수 있으니 콘솔에서 번호별 받는 곳을 확인하세요).
 - 번호별 받는 곳 저장이 아직 열리지 않은 계정이면 예제가 안내를 찍습니다. 콘솔 전화번호 › 번호 상세 › 받는 곳에서 「SIP 트렁크」를 고르거나, 트렁크의 `inboundEnabled` 를 켜면 받는 곳을 정하지 않은 번호가 모두 이 트렁크로 갑니다.
 
 ### 전화 없이 시험하기
