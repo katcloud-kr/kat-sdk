@@ -65,6 +65,7 @@ __all__ = [
     "pcm16_to_ulaw",
     "resample_pcm16",
     "tool",
+    "typecast_tts",
     "ulaw_to_pcm16",
 ]
 
@@ -768,4 +769,5 @@ from ._voice_pipeline import (  # noqa: E402,F401
     openai_stt,
     openai_tts,
     pipeline,
+    typecast_tts,
 )

@@ -4,6 +4,7 @@
 
 ```bash
 npm install -g @katcloud/cli
+# 또는 macOS·Linux Homebrew: brew install katcloud-kr/tap/kat
 kat login
 kat numbers list
 kat sms send --from 07012345678 --to 01098765432 --text "안녕하세요"

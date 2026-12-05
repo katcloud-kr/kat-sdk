@@ -2,6 +2,12 @@
 
 Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 번호로 함께 나갑니다. 최신 버전이 위에 있습니다.
 
+## 0.14.0 (2026-12-05)
+
+- 음성 합성 부품 `typecast_tts` / `typecastTts`: Typecast(한국어 목소리) 스트리밍 음성을 받는 대로 통화 코덱(G.711 8 kHz)으로 바꿔 보냅니다. 감정(`prompt`)·높낮이·빠르기(`output`) 지정.
+- LiveKit 예제: KAT Cloud 번호를 SIP 트렁크로 LiveKit Agents 앱에 잇는 Python·Node 스크립트(받는 전화·거는 전화).
+- Homebrew 로 CLI 설치: `brew install katcloud-kr/tap/kat`.
+
 ## 0.13.0 (2026-12-05)
 
 - 통화 기록에 화자별 녹음(`include_tracks` / `includeTracks`): 손님·상담원 목소리를 따로 담은 파일 주소.

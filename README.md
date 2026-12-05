@@ -19,6 +19,7 @@
 pip install katcloud
 npm install @katcloud/sdk
 npm install -g @katcloud/cli
+brew install katcloud-kr/tap/kat   # macOS·Linux 에서 CLI 를 Homebrew 로
 ```
 
 이 저장소를 받아 로컬에서 쓰려면:
