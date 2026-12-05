@@ -194,7 +194,30 @@ const handler = pipeline({
 - `transfer_call` 도구가 손님에게 할 말(`message`)과 함께 직원에게 들려줄 요약(`summary`)을 받습니다. 직원이 받으면 요약을 직원에게만 읽어 주고, 다 재생되면 손님과 연결합니다.
 - 연결 전에 직원이 끊으면 손님은 모델에게 돌아오고, 모델은 그 사실을 듣고 손님에게 알립니다. 아무도 받지 않을 때도 지금처럼 모델에게 돌아옵니다.
 - 모델이 요약 없이 넘기면 바로 넘기기로 처리합니다. 직원의 말은 모델에게 보내지 않습니다. `onEvent` 로 직원에게 한 말이 `briefing` 으로, 연결되면 `{ type: 'transfer.bridged', reason: 'request' }` 가 옵니다.
-- 음성 모델 처리기(`openaiRealtime`, `geminiLive`, `elevenlabsAgent`, `deepgramAgent`)는 아직 안내 후 넘기기를 하지 않습니다. 필요하면 아래처럼 `call` 로 직접 합니다.
+
+음성 모델 처리기(`openaiRealtime`, `geminiLive`, `elevenlabsAgent`, `deepgramAgent`)도 같은 옵션을 받습니다.
+
+```js
+const handler = openaiRealtime({
+  apiKey: KEY, instructions: '가게 상담원입니다.',
+  transferTo: ['01012345678'],
+  warmTransfer: true,
+  bridgeTimeoutSec: 30, // 선택
+});
+```
+
+- `transfer_call` 도구에 요약(`summary`)이 더해집니다. 손님에게 할 말은 지금처럼 모델이 직접 말합니다(`deepgramAgent` 는 조립형처럼 `message` 도 받습니다). 요약이 없으면 바로 넘기기입니다.
+- 직원이 받으면 직원 목소리와 대기 중인 손님 소리는 모델에게 보내지 않고, 모델이 요약을 직원에게만 말하게 합니다. 그 말이 다 재생되면 손님과 연결합니다.
+- 연결 전에 직원이 끊으면 아직 재생되지 않은 안내를 지우고(`clear`), 모델에게 그 사실을 알려 손님과 다시 이야기하게 합니다.
+- 요약을 말하게 하는 방법은 모델마다 다릅니다.
+  - `deepgramAgent`: `InjectAgentMessage` 로 요약을 그대로 말하게 하고, `AgentAudioDone` 뒤에 연결합니다. 거절되면(`InjectionRefused`) 안내 없이 연결합니다.
+  - `openaiRealtime`: 요약을 그대로 말하라는 지시를 담아 응답을 하나 요청합니다(도구 호출 없음). 그 응답이 끝나면(`response.done`) 연결합니다.
+  - `geminiLive`: 같은 지시를 사용자 메시지로 보내고, 그 차례가 끝나면(`turnComplete`) 연결합니다.
+  - `elevenlabsAgent`: 같은 지시를 `user_message` 로 보냅니다. 에이전트가 말을 마쳤다는 신호가 없어서, 말소리가 1.5초 끊기면 연결합니다(10초 동안 말이 없으면 그냥 연결). 에이전트의 `transfer_call` 클라이언트 도구에 `summary` 인자를 직접 추가해야 합니다.
+  - `openaiRealtime`·`geminiLive`·`elevenlabsAgent` 는 지시로 말하게 하므로 글자 그대로라는 보장은 없습니다.
+- 실제 모델 서비스로는 시험하지 않았습니다(가짜 모델 서버와 `FakePhone` 으로 확인).
+
+필요하면 아래처럼 `call` 로 직접 합니다.
 
 직접 다룰 때:
 

@@ -795,6 +795,18 @@ const WARM_TRANSFER_SPEC = {
   },
 };
 
+// transfer_call for a warm transfer on a speech-to-speech model: it says its words to the caller itself, so only the summary.
+const WARM_TRANSFER_TOOL = {
+  name: 'transfer_call',
+  description: TRANSFER_TOOL.description,
+  parameters: { type: 'object', properties: { summary: WARM_TRANSFER_SPEC.parameters.properties.summary }, required: ['summary'] },
+};
+
+/** What a speech-to-speech model is told when the staff member of a warm transfer answers. */
+const briefingNote = (summary) =>
+  '(System: a staff member has answered the transfer. Only they can hear you now; the caller is on hold. ' +
+  `Say exactly this to them, word for word, and nothing else: ${summary})`;
+
 /** The `message` argument of a hang_up / transfer_call call ('' when there is none). */
 function lastWords(args, key = 'message') {
   try {
@@ -865,10 +877,11 @@ class Toolbox {
     this.pending = null;
     this.lastAudio = Date.now();
     this.timer = null;
-    // warm transfer (pipeline only): the model's briefing for the staff member, spoken before bridging
+    // warm transfer: the model's briefing for the staff member, spoken before bridging
     this.warm = Boolean(_warm);
     this.bridgeTimeoutSec = bridgeTimeoutSec;
     this.summary = '';
+    this._briefing = false; // a briefing was started and the staff member may still be hearing it
   }
 
   /** `{ name, description, parameters }` for every tool, your own first. */
@@ -878,7 +891,8 @@ class Toolbox {
       description: t.description ?? '',
       parameters: t.parameters ?? { type: 'object', properties: {} },
     }));
-    const builtin = this.actions.filter((a) => !this.tools.has(a)).map((a) => ({ ...(a === 'hang_up' ? HANGUP_TOOL : TRANSFER_TOOL) }));
+    const builtinSpec = (a) => (a === 'hang_up' ? HANGUP_TOOL : this.warm ? WARM_TRANSFER_TOOL : TRANSFER_TOOL);
+    const builtin = this.actions.filter((a) => !this.tools.has(a)).map((a) => ({ ...builtinSpec(a) }));
     return [...own, ...builtin, ...(this.dtmf ? [{ ...DTMF_TOOL }] : [])];
   }
 
@@ -987,6 +1001,7 @@ class Toolbox {
       else this.call.transfer(this.transferTo, { onFail: 'resume' });
     } else if (event.type === 'transfer.answered' && this.warm && event.data?.transfer?.mode === 'warm') {
       this.trace.event('briefing the staff member');
+      this._briefing = true;
       return 'briefing';
     } else if (event.type === 'mark' && event.name === MARK_PREFIX + 'bridge') {
       if (this.call.briefing) {
@@ -996,6 +1011,11 @@ class Toolbox {
       }
     } else if (event.type === 'transfer.failed') {
       this.trace.event('transfer failed', {}, 'warn');
+      if (this._briefing) {
+        // the caller is back: drop what has not played of the briefing
+        this._briefing = false;
+        this.call.clear();
+      }
       return 'transfer_failed';
     }
     return null;
@@ -1004,6 +1024,24 @@ class Toolbox {
   /** The briefing has been sent: connect the caller once it has played. */
   briefed() {
     this.call.mark(MARK_PREFIX + 'bridge');
+  }
+
+  /**
+   * For models that do not report the end of a turn: once the briefing has been spoken (audio arrived after
+   * `since`, then none for `quietMs`), connect the caller. Without any audio for `waitMs` it connects anyway.
+   */
+  async briefedWhenQuiet(since, waitMs = 10000) {
+    while (this.call.briefing) {
+      const now = Date.now();
+      if (this.lastAudio > since) {
+        if (now - this.lastAudio >= this.quietMs) break;
+      } else if (now - since >= waitMs) {
+        this.trace.event('briefing not spoken', {}, 'warn');
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (this.call.briefing) this.briefed(); // not after the staff member hung up in the meantime
   }
 
   close() {
@@ -1015,6 +1053,12 @@ class Toolbox {
 const withQuery = (url, query) => `${url}${url.includes('?') ? '&' : '?'}${query}`;
 const g711ToPcm = (call, data) => (call.codec === 'PCMA' ? alawToPcm16(data) : ulawToPcm16(data));
 const detach = (promise) => void promise.catch(() => {}); // a slow tool must not hold up the audio
+// Caller audio to pass to the model: not the staff member's words, and nothing while they are being briefed.
+const forModel = (call, event) => Boolean(event.payload) && event.track !== 'agent' && !call.briefing;
+const checkWarm = (opts) => {
+  if (opts.warmTransfer && opts.bridgeTimeoutSec !== undefined && opts.bridgeTimeoutSec !== null) _checkBridgeTimeout(opts.bridgeTimeoutSec);
+};
+const warmToolbox = (call, opts, quietMs) => new Toolbox(call, { ...opts, _warm: Boolean(opts.warmTransfer) }, quietMs);
 
 /** Run both directions until one ends, then close the model socket. */
 async function run(modelWs, phoneToModel, modelToPhone, cleanup) {
@@ -1040,16 +1084,23 @@ async function run(modelWs, phoneToModel, modelToPhone, cleanup) {
  * `dtmf: true` lets the model press keypad keys with a `send_dtmf` tool, for example to get through a phone
  * menu on an outbound call (off by default). Keys the caller presses are always passed to the model as a
  * short user message, for example `(The caller pressed 1 on the keypad.)`.
+ * `warmTransfer: true` makes `transfer_call` a warm transfer, as in `pipeline`: the model also writes a short
+ * `summary`; when the staff member answers, the model is asked to say it to them alone (the caller hears hold
+ * music) and the caller is connected once it has played. If the staff member hangs up first, the caller comes
+ * back to the model. `bridgeTimeoutSec` (1-120, KAT's default 30) connects them anyway when the briefing takes
+ * longer.
  * @param {{ apiKey: string, instructions: string, model?: string, voice?: string, greeting?: string,
  *   session?: object, url?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
- *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean }} opts
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean,
+ *   warmTransfer?: boolean, bridgeTimeoutSec?: number }} opts
  */
 export function openaiRealtime(opts) {
   const { apiKey, instructions, model = 'gpt-realtime-2.1', voice, greeting, session, onEvent } = opts;
   const url = opts.url ?? 'wss://api.openai.com/v1/realtime';
+  checkWarm(opts);
   return async (call) => {
     const fmt = call.codec === 'PCMA' ? 'audio/pcma' : 'audio/pcmu';
-    const toolbox = new Toolbox(call, opts);
+    const toolbox = warmToolbox(call, opts);
     const ws = await connectWebSocket(withQuery(url, `model=${encodeURIComponent(model)}`), {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
@@ -1089,6 +1140,15 @@ export function openaiRealtime(opts) {
       replyQueued = false;
       send({ type: 'response.create' });
     };
+    const whenIdle = () => (active ? new Promise((resolve) => waiting.push(resolve)) : Promise.resolve());
+    let briefAsked = false; // the briefing response was requested and has not ended yet
+    const briefStaff = async () => {
+      // Warm transfer answered: only the staff member hears the model now. Bridge once its words have played.
+      await whenIdle();
+      if (!call.briefing) return;
+      briefAsked = true;
+      send({ type: 'response.create', response: { instructions: briefingNote(toolbox.summary), tool_choice: 'none' } });
+    };
     send({ type: 'session.update', session: config });
     if (greeting) send({ type: 'response.create', response: { instructions: 'Greet the caller by saying exactly: ' + greeting } });
     await run(
@@ -1096,13 +1156,22 @@ export function openaiRealtime(opts) {
       async () => {
         for await (const event of call) {
           if (event.type === 'media') {
-            if (event.payload && !send({ type: 'input_audio_buffer.append', audio: event.payload })) return;
+            // the staff member's words are not for the model; the caller is on hold while briefing
+            if (forModel(call, event) && !send({ type: 'input_audio_buffer.append', audio: event.payload })) return;
             continue;
           }
           const result = toolbox.phoneEvent(event);
           if (result === 'end') return;
-          if (result === 'transfer_failed') say(TRANSFER_FAILED);
-          else if (result === 'dtmf') detach(key(event.digit));
+          if (result === 'briefing') detach(briefStaff());
+          else if (result === 'transfer_failed') {
+            if (briefAsked) {
+              // the staff member left during the briefing: stop it
+              briefAsked = false;
+              if (active) send({ type: 'response.cancel' });
+            }
+            const note = transferFailedNote(event);
+            detach(whenIdle().then(() => say(note)));
+          } else if (result === 'dtmf' && !call.briefing) detach(key(event.digit));
         }
       },
       async () => {
@@ -1126,6 +1195,10 @@ export function openaiRealtime(opts) {
             active = false;
             for (const resolve of waiting.splice(0)) resolve();
             toolbox.turnDone(); // the mark comes back once everything said so far has played
+            if (briefAsked) {
+              briefAsked = false;
+              toolbox.briefed();
+            }
           }
           await onEvent?.(call, event);
         }
@@ -1139,18 +1212,23 @@ export function openaiRealtime(opts) {
  * Call handler: connect the caller to a Google Gemini Live model. Caller audio is sent as 16-bit PCM at
  * 8 kHz; the model's 24 kHz speech is converted back to the call's codec.
  * `tools`, `hangup`, `transferTo` and `dtmf` work as in `openaiRealtime`. Keys the caller presses reach
- * the model as text.
+ * the model as text. `warmTransfer` and `bridgeTimeoutSec` work as in `openaiRealtime`: the model is asked to
+ * say its summary to the staff member alone (Gemini cannot be given words to speak verbatim), and the caller is
+ * connected once that turn has played.
  * @param {{ apiKey: string, instructions: string, model?: string, voice?: string, greeting?: string,
  *   setup?: object, url?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
- *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean }} opts
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean,
+ *   warmTransfer?: boolean, bridgeTimeoutSec?: number }} opts
  */
 export function geminiLive(opts) {
   const { apiKey, instructions, model = 'gemini-4-live', voice, greeting, setup, onEvent } = opts;
   const url =
     opts.url ??
     'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+  checkWarm(opts);
   return async (call) => {
-    const toolbox = new Toolbox(call, opts);
+    const toolbox = warmToolbox(call, opts);
+    let briefAsked = false; // the briefing turn was asked for and has not ended yet
     const ws = await connectWebSocket(withQuery(url, `key=${encodeURIComponent(apiKey)}`));
     const config = {
       model: model.startsWith('models/') ? model : 'models/' + model,
@@ -1192,15 +1270,21 @@ export function geminiLive(opts) {
       async () => {
         for await (const event of call) {
           if (event.type === 'media') {
-            if (!event.payload) continue;
+            if (!forModel(call, event)) continue;
             const data = g711ToPcm(call, event.audio).toString('base64');
             if (!ws.send(JSON.stringify({ realtimeInput: { audio: { data, mimeType: 'audio/pcm;rate=8000' } } }))) return;
             continue;
           }
           const result = toolbox.phoneEvent(event);
           if (result === 'end') return;
-          if (result === 'transfer_failed') say(TRANSFER_FAILED);
-          else if (result === 'dtmf') say(keyPressed(event.digit));
+          if (result === 'briefing') {
+            // Only the staff member hears the model now. Bridge once this turn has played.
+            briefAsked = true;
+            say(briefingNote(toolbox.summary));
+          } else if (result === 'transfer_failed') {
+            briefAsked = false;
+            say(transferFailedNote(event));
+          } else if (result === 'dtmf' && !call.briefing) say(keyPressed(event.digit));
         }
       },
       async () => {
@@ -1221,7 +1305,13 @@ export function geminiLive(opts) {
             if (toolbox.isAction(fc.name)) await answer(fc);
             else detach(answer(fc));
           }
-          if (content.turnComplete) toolbox.turnDone();
+          if (content.turnComplete) {
+            toolbox.turnDone();
+            if (briefAsked) {
+              briefAsked = false;
+              toolbox.briefed();
+            }
+          }
           await onEvent?.(call, event);
         }
       },
@@ -1243,16 +1333,23 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * up after its last words have played. `dtmf: true` runs a client tool named `send_dtmf` (argument `digits`)
  * that presses keypad keys; add that client tool to the agent. Keys the caller presses are sent to the agent
  * as a user message.
+ *
+ * `warmTransfer: true`: a warm transfer, as in `openaiRealtime`. Give the agent's `transfer_call` client tool a
+ * `summary` parameter (a short briefing for the staff member). When the staff member answers, the agent is
+ * asked by a user message to say the summary to them alone; once its speech has stopped for 1.5 s, the caller
+ * is connected.
  * @param {{ agentId: string, apiKey?: string, instructions?: string, greeting?: string, init?: object,
  *   url?: string, signedUrlEndpoint?: string, onEvent?: (call: Call, event: any) => any, hangup?: boolean,
- *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean }} opts
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean,
+ *   warmTransfer?: boolean, bridgeTimeoutSec?: number }} opts
  */
 export function elevenlabsAgent(opts) {
   const { agentId, apiKey, instructions, greeting, init, onEvent } = opts;
   const url = opts.url ?? 'wss://api.elevenlabs.io/v1/convai/conversation';
   const signedUrlEndpoint = opts.signedUrlEndpoint ?? 'https://api.elevenlabs.io/v1/convai/conversation/get-signed-url';
+  checkWarm(opts);
   return async (call) => {
-    const toolbox = new Toolbox(call, opts, 1500);
+    const toolbox = warmToolbox(call, opts, 1500);
     let target = withQuery(url, `agent_id=${encodeURIComponent(agentId)}`);
     if (apiKey) {
       const res = await fetch(withQuery(signedUrlEndpoint, `agent_id=${encodeURIComponent(agentId)}`), {
@@ -1283,7 +1380,7 @@ export function elevenlabsAgent(opts) {
       async () => {
         for await (const event of call) {
           if (event.type === 'media') {
-            if (!event.payload || !ready || agentLeft) continue;
+            if (!forModel(call, event) || !ready || agentLeft) continue;
             let chunk;
             if (formats.in === 'ulaw_8000') {
               chunk = call.codec === 'PCMU' ? event.audio : pcm16ToUlaw(g711ToPcm(call, event.audio));
@@ -1293,8 +1390,14 @@ export function elevenlabsAgent(opts) {
           }
           const result = toolbox.phoneEvent(event);
           if (result === 'end') return;
-          if (result === 'transfer_failed') ws.send(JSON.stringify({ type: 'user_message', text: TRANSFER_FAILED }));
-          else if (result === 'dtmf' && ready && !agentLeft) {
+          if (result === 'briefing') {
+            // Only the staff member hears the agent now. It reports no end of turn: bridge once it is quiet.
+            const since = Date.now();
+            ws.send(JSON.stringify({ type: 'user_message', text: briefingNote(toolbox.summary) }));
+            detach(toolbox.briefedWhenQuiet(since));
+          } else if (result === 'transfer_failed') {
+            ws.send(JSON.stringify({ type: 'user_message', text: transferFailedNote(event) }));
+          } else if (result === 'dtmf' && ready && !agentLeft && !call.briefing) {
             ws.send(JSON.stringify({ type: 'user_message', text: keyPressed(event.digit) }));
           }
         }
@@ -1350,19 +1453,23 @@ export function elevenlabsAgent(opts) {
  * Call handler: connect the caller to a Deepgram Voice Agent. Phone audio passes straight through.
  * `listen`, `think` and `speak` are the provider objects of the Settings message.
  * `tools`, `hangup`, `transferTo` and `dtmf` work as in `openaiRealtime`. Keys the caller presses reach
- * the agent as text.
+ * the agent as text. `warmTransfer` and `bridgeTimeoutSec` work as in `openaiRealtime`: the agent speaks the
+ * summary word for word (`InjectAgentMessage`) to the staff member alone, and the caller is connected once it
+ * has played.
  * @param {{ apiKey: string, instructions: string, greeting?: string, listen?: object, think?: object,
  *   speak?: object, settings?: object, url?: string, keepAliveMs?: number,
  *   onEvent?: (call: Call, event: any) => any, hangup?: boolean,
- *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean }} opts
+ *   transferTo?: Array<string | { number: string, timeoutSec?: number }>, tools?: object[], dtmf?: boolean,
+ *   warmTransfer?: boolean, bridgeTimeoutSec?: number }} opts
  */
 export function deepgramAgent(opts) {
   const { apiKey, instructions, greeting, listen, think, speak, settings, onEvent } = opts;
   const url = opts.url ?? 'wss://agent.deepgram.com/v1/agent/converse';
   const keepAliveMs = opts.keepAliveMs ?? 5000;
+  checkWarm(opts);
   return async (call) => {
     const encoding = call.codec === 'PCMA' ? 'alaw' : 'mulaw';
-    const toolbox = new Toolbox(call, opts);
+    const toolbox = warmToolbox(call, opts);
     const ws = await connectWebSocket(url, { headers: { Authorization: `Token ${apiKey}` } });
     const config = {
       type: 'Settings',
@@ -1383,7 +1490,8 @@ export function deepgramAgent(opts) {
     let ready = false;
     // spoke: the agent said something since the caller's last words.
     // goodbye: the last words the SDK asked the agent to say, until they have been spoken.
-    const turn = { spoke: false, goodbye: null, speaking: false };
+    // briefing: the summary was given to the agent to say to the staff member, until it has been spoken.
+    const turn = { spoke: false, goodbye: null, speaking: false, briefing: false };
     const answer = async (fc) => {
       const content = await toolbox.run(fc.name, fc.arguments);
       ws.send(JSON.stringify({ type: 'FunctionCallResponse', id: fc.id, name: fc.name, content }));
@@ -1406,13 +1514,19 @@ export function deepgramAgent(opts) {
       async () => {
         for await (const event of call) {
           if (event.type === 'media') {
-            if (event.payload && ready && !ws.send(event.audio)) return;
+            if (forModel(call, event) && ready && !ws.send(event.audio)) return;
             continue;
           }
           const result = toolbox.phoneEvent(event);
           if (result === 'end') return;
-          if (result === 'transfer_failed') ws.send(JSON.stringify({ type: 'InjectUserMessage', content: TRANSFER_FAILED }));
-          else if (result === 'dtmf' && ready) ws.send(JSON.stringify({ type: 'InjectUserMessage', content: keyPressed(event.digit) }));
+          if (result === 'briefing') {
+            // Only the staff member hears the agent now: it says the summary word for word, then we bridge.
+            turn.briefing = true;
+            ws.send(JSON.stringify({ type: 'InjectAgentMessage', message: toolbox.summary }));
+          } else if (result === 'transfer_failed') {
+            turn.briefing = false;
+            ws.send(JSON.stringify({ type: 'InjectUserMessage', content: transferFailedNote(event) }));
+          } else if (result === 'dtmf' && ready && !call.briefing) ws.send(JSON.stringify({ type: 'InjectUserMessage', content: keyPressed(event.digit) }));
         }
       },
       async () => {
@@ -1439,6 +1553,11 @@ export function deepgramAgent(opts) {
               if (toolbox.isAction(fc.name)) await act(fc);
               else detach(answer(fc));
             }
+          } else if (turn.briefing && (event.type === 'AgentAudioDone' || event.type === 'InjectionRefused')) {
+            // Spoken, or refused (then the caller is connected without a briefing).
+            if (event.type === 'InjectionRefused') toolbox.trace.event('briefing refused', {}, 'warn');
+            turn.briefing = false;
+            toolbox.briefed();
           } else if (event.type === 'InjectionRefused') {
             if (turn.goodbye) {
               // Not said: act after the next turn ends, or once the line has been quiet for a while.

@@ -74,6 +74,26 @@ WARM_TRANSFER_SPEC = {
 }
 
 
+# transfer_call for a warm transfer on a speech-to-speech model: it says its words to the caller itself, so only the summary.
+WARM_TRANSFER = {
+    "name": "transfer_call",
+    "description": TRANSFER["description"],
+    "parameters": {
+        "type": "object",
+        "properties": {"summary": WARM_TRANSFER_SPEC["parameters"]["properties"]["summary"]},
+        "required": ["summary"],
+    },
+}
+
+
+def briefing_note(summary: str) -> str:
+    """What a speech-to-speech model is told when the staff member of a warm transfer answers."""
+    return (
+        "(System: a staff member has answered the transfer. Only they can hear you now; the caller is on hold. "
+        "Say exactly this to them, word for word, and nothing else: %s)" % summary
+    )
+
+
 def last_words(arguments: Any, key: str = "message") -> str:
     """The ``message`` argument of a hang_up / transfer_call call ("" when there is none)."""
     try:
@@ -251,16 +271,22 @@ class Toolbox:
         self._settle: Optional["asyncio.Future[Any]"] = None
         self._jobs: "set[asyncio.Future[Any]]" = set()
         self.dtmf_pause = DTMF_PAUSE_SECONDS
-        # warm transfer (pipeline only): the model's briefing for the staff member, spoken before bridging
+        # warm transfer: the model's briefing for the staff member, spoken before bridging
         self.warm = bool(warm)
         self.bridge_timeout = bridge_timeout
         self.summary = ""
+        self._briefing = False  # a briefing was started and the staff member may still be hearing it
 
     @property
     def specs(self) -> List[Dict[str, Any]]:
         """``{"name", "description", "parameters"}`` for every tool, your own first."""
         own = [{k: s[k] for k in ("name", "description", "parameters")} for s in self.tools.values()]
-        builtin = [dict(HANGUP if a == "hang_up" else TRANSFER) for a in self.actions if a not in self.tools]
+        def builtin_spec(name: str) -> Dict[str, Any]:
+            if name == "hang_up":
+                return dict(HANGUP)
+            return dict(WARM_TRANSFER if self.warm else TRANSFER)
+
+        builtin = [builtin_spec(a) for a in self.actions if a not in self.tools]
         return own + builtin + ([dict(DTMF)] if self.dtmf else [])
 
     @property
@@ -384,6 +410,7 @@ class Toolbox:
                 await self.call.transfer(*self.transfer_to, on_fail="resume")
         elif event.type == "transfer.answered" and self.warm and (event.data.get("transfer") or {}).get("mode") == "warm":
             self.trace.event("briefing the staff member")
+            self._briefing = True
             return "briefing"
         elif event.type == "mark" and event.name == MARK_PREFIX + "bridge":
             if self.call.briefing:  # not after the staff member hung up in the meantime
@@ -391,12 +418,31 @@ class Toolbox:
                 await self.call.bridge_transfer()
         elif event.type == "transfer.failed":
             self.trace.event("transfer failed", 30)
+            if self._briefing:  # the caller is back: drop what has not played of the briefing
+                self._briefing = False
+                await self.call.clear()
             return "transfer_failed"
         return None
 
     async def briefed(self) -> None:
         """The briefing has been sent: connect the caller once it has played."""
         await self.call.mark(MARK_PREFIX + "bridge")
+
+    async def briefed_when_quiet(self, since: float, wait_seconds: float = 10.0) -> None:
+        """For models that do not report the end of a turn: once the briefing has been spoken
+        (audio arrived after ``since``, then none for :attr:`quiet_seconds`), connect the caller.
+        Without any audio for ``wait_seconds`` the caller is connected anyway."""
+        while self.call.briefing:
+            now = time.monotonic()
+            if self.last_audio > since:
+                if now - self.last_audio >= self.quiet_seconds:
+                    break
+            elif now - since >= wait_seconds:
+                self.trace.event("briefing not spoken", 30)
+                break
+            await asyncio.sleep(0.1)
+        if self.call.briefing:  # not after the staff member hung up in the meantime
+            await self.briefed()
 
     def close(self) -> None:
         for job in list(self._jobs):

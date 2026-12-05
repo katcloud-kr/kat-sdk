@@ -648,7 +648,7 @@ class MediaStreamServer:
 
 # ---------------------------------------------------------------- speech-to-speech bridge
 
-from ._voice_tools import MARK_PREFIX as _MARK_PREFIX, TRANSFER_FAILED, Toolbox, key_pressed  # noqa: E402
+from ._voice_tools import MARK_PREFIX as _MARK_PREFIX, Toolbox, briefing_note, key_pressed, transfer_failed_note  # noqa: E402
 
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
 
@@ -677,6 +677,8 @@ def openai_realtime(
     transfer_to: Optional[List[Any]] = None,
     tools: Optional[List[Any]] = None,
     dtmf: bool = False,
+    warm_transfer: bool = False,
+    bridge_timeout: Optional[int] = None,
 ) -> Handler:
     """A call handler that connects the caller to an OpenAI Realtime model.
 
@@ -701,7 +703,16 @@ def openai_realtime(
     example to get through a phone menu on an outbound call (off by default).
     Keys the caller presses are always passed to the model as a short user
     message, for example ``(The caller pressed 1 on the keypad.)``.
+    ``warm_transfer=True`` makes ``transfer_call`` a warm transfer, as in
+    :func:`katcloud.voice.pipeline`: the model also writes a short ``summary``;
+    when the staff member answers, the model is asked to say it to them alone
+    (the caller hears hold music) and the caller is connected once it has
+    played. If the staff member hangs up first, the caller comes back to the
+    model. ``bridge_timeout`` (1-120 s, KAT's default 30) connects them anyway
+    when the briefing takes longer.
     """
+    if warm_transfer and bridge_timeout is not None:
+        check_bridge_timeout(bridge_timeout)
 
     async def handler(call: Call) -> None:
         fmt = "audio/pcma" if call.codec == "PCMA" else "audio/pcmu"
@@ -719,12 +730,13 @@ def openai_realtime(
             config["audio"]["output"]["voice"] = voice
         if session:
             _merge(config, session)
-        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
+        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf, warm=warm_transfer, bridge_timeout=bridge_timeout)
         if toolbox.specs:
             config["tools"] = list(config.get("tools") or []) + [dict(spec, type="function") for spec in toolbox.specs]
         idle = asyncio.Event()  # no response in progress, so a new one may be requested
         idle.set()
         reply_queued = {"v": False}
+        brief = {"v": False}  # the briefing response was requested and has not ended yet
 
         async def send(message: Dict[str, Any]) -> None:
             await model_ws.send(json.dumps(message, separators=(",", ":")))
@@ -764,18 +776,38 @@ def openai_realtime(
                 await call.clear()
             toolbox.spawn(reply_soon())
 
+        async def brief_staff() -> None:
+            # Warm transfer answered: only the staff member hears the model now. Bridge once its words have played.
+            await idle.wait()
+            if not call.briefing:
+                return
+            brief["v"] = True
+            response = {"instructions": briefing_note(toolbox.summary), "tool_choice": "none"}
+            await send({"type": "response.create", "response": response})
+
+        async def say_when_idle(text: str) -> None:
+            await idle.wait()
+            await say(text)
+
         async def phone_to_model() -> None:
             async for event in call:
                 if event.type == "media":
-                    if event.payload:
+                    # the staff member's words are not for the model; the caller is on hold while briefing
+                    if event.payload and event.track != "agent" and not call.briefing:
                         await send({"type": "input_audio_buffer.append", "audio": event.payload})
                     continue
                 result = await toolbox.phone_event(event)
                 if result == "end":
                     return
-                if result == "transfer_failed":
-                    await say(TRANSFER_FAILED)
-                elif result == "dtmf":
+                if result == "briefing":
+                    toolbox.spawn(brief_staff())
+                elif result == "transfer_failed":
+                    if brief["v"]:  # the staff member left during the briefing: stop it
+                        brief["v"] = False
+                        if not idle.is_set():
+                            await send({"type": "response.cancel"})
+                    toolbox.spawn(say_when_idle(transfer_failed_note(event)))
+                elif result == "dtmf" and not call.briefing:
                     await key(event.digit or "")
 
         async def model_to_phone() -> None:
@@ -806,6 +838,9 @@ def openai_realtime(
                 elif kind == "response.done":
                     idle.set()
                     await toolbox.turn_done()  # the mark comes back once everything said so far has played
+                    if brief["v"]:
+                        brief["v"] = False
+                        await toolbox.briefed()
                 if on_event is not None:
                     result = on_event(call, event)
                     if asyncio.iscoroutine(result):

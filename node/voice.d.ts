@@ -165,6 +165,13 @@ export declare function openaiRealtime(opts: {
   tools?: VoiceTool[];
   /** Let the model press keypad keys with a `send_dtmf` tool, e.g. through a phone menu (default false). */
   dtmf?: boolean;
+  /**
+   * Make `transfer_call` a warm transfer (default false), as in `pipeline`: the model also gives a `summary`,
+   * which it says only to the staff member when they answer; the caller is connected once it has played.
+   */
+  warmTransfer?: boolean;
+  /** Warm transfer: KAT connects the caller anyway after this many seconds (1-120, default 30). */
+  bridgeTimeoutSec?: number;
 }): CallHandler;
 
 export declare function geminiLive(opts: {
@@ -184,6 +191,13 @@ export declare function geminiLive(opts: {
   tools?: VoiceTool[];
   /** Let the model press keypad keys with a `send_dtmf` tool, e.g. through a phone menu (default false). */
   dtmf?: boolean;
+  /**
+   * Make `transfer_call` a warm transfer (default false), as in `pipeline`: the model also gives a `summary`,
+   * which it says only to the staff member when they answer; the caller is connected once it has played.
+   */
+  warmTransfer?: boolean;
+  /** Warm transfer: KAT connects the caller anyway after this many seconds (1-120, default 30). */
+  bridgeTimeoutSec?: number;
 }): CallHandler;
 
 export declare function elevenlabsAgent(opts: {
@@ -203,6 +217,13 @@ export declare function elevenlabsAgent(opts: {
   tools?: VoiceTool[];
   /** Run a `send_dtmf` client tool (argument `digits`) defined on the agent: it presses keypad keys. */
   dtmf?: boolean;
+  /**
+   * Make `transfer_call` a warm transfer (default false), as in `pipeline`: the model also gives a `summary`,
+   * which it says only to the staff member when they answer; the caller is connected once it has played.
+   */
+  warmTransfer?: boolean;
+  /** Warm transfer: KAT connects the caller anyway after this many seconds (1-120, default 30). */
+  bridgeTimeoutSec?: number;
 }): CallHandler;
 
 export declare function deepgramAgent(opts: {
@@ -224,6 +245,13 @@ export declare function deepgramAgent(opts: {
   tools?: VoiceTool[];
   /** Let the model press keypad keys with a `send_dtmf` tool, e.g. through a phone menu (default false). */
   dtmf?: boolean;
+  /**
+   * Make `transfer_call` a warm transfer (default false), as in `pipeline`: the model also gives a `summary`,
+   * which it says only to the staff member when they answer; the caller is connected once it has played.
+   */
+  warmTransfer?: boolean;
+  /** Warm transfer: KAT connects the caller anyway after this many seconds (1-120, default 30). */
+  bridgeTimeoutSec?: number;
 }): CallHandler;
 
 // ---- Assembled agents: speech-to-text + text model + text-to-speech

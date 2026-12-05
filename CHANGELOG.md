@@ -4,6 +4,9 @@ Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 �
 
 ## 다음 버전
 
+- 음성 모델 처리기도 안내 후 넘기기를 합니다: `openai_realtime`·`gemini_live`·`elevenlabs_agent`·`deepgram_agent(warm_transfer=True, bridge_timeout=30)` / `openaiRealtime`·`geminiLive`·`elevenlabsAgent`·`deepgramAgent({ warmTransfer: true, bridgeTimeoutSec: 30 })`. 직원이 받으면 모델이 요약을 직원에게만 말하고, 다 재생되면 손님과 연결합니다. 직원이 먼저 끊으면 모델에게 돌아옵니다. Deepgram 은 요약을 그대로 말하고, 나머지는 지시로 말하게 합니다. ElevenLabs 는 에이전트의 `transfer_call` 클라이언트 도구에 `summary` 인자를 추가해야 합니다.
+- 안내 중 직원이 끊으면 아직 재생되지 않은 안내를 지웁니다(`clear`). 조립형 `pipeline` 도 같습니다.
+- 바로 넘기기가 실패했을 때 OpenAI Realtime 은 진행 중인 응답이 끝난 뒤 실패를 알립니다.
 - Asterisk · FreeSWITCH 예제(`examples/pbx`): 내 교환기를 SIP 트렁크로 KAT 번호에 잇는 설정 파일과, 트렁크를 만들고 그 파일을 채워 주는 Python·Node 스크립트(`pbx_trunk.py` · `pbx-trunk.mjs`).
 
 ## 0.15.0 (2026-12-06)

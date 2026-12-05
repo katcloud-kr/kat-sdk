@@ -6,11 +6,12 @@ Imported by :mod:`katcloud.voice`; use the names from there.
 import asyncio
 import base64
 import json
+import time
 import urllib.request
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from . import _ws
-from ._voice_tools import TRANSFER_FAILED, Toolbox, key_pressed, last_words
+from ._voice_tools import Toolbox, briefing_note, key_pressed, last_words, transfer_failed_note
 
 GEMINI_LIVE_URL = (
     "wss://generativelanguage.googleapis.com/ws/"
@@ -72,6 +73,18 @@ async def _run(model_ws: "_ws.WebSocket", *coros: Awaitable[Any], toolbox: Any =
         await model_ws.close(1000)
 
 
+def _check_warm(warm_transfer: bool, bridge_timeout: Optional[int]) -> None:
+    if warm_transfer and bridge_timeout is not None:
+        from .voice import check_bridge_timeout
+
+        check_bridge_timeout(bridge_timeout)
+
+
+def _for_model(call: Any, event: Any) -> bool:
+    """Caller audio to pass to the model: not the staff member's words, and nothing while they are being briefed."""
+    return bool(event.payload) and event.track != "agent" and not call.briefing
+
+
 def _g711_to_pcm(call: Any, data: bytes) -> bytes:
     from .voice import alaw_to_pcm16, ulaw_to_pcm16
 
@@ -96,6 +109,8 @@ def gemini_live(
     transfer_to: Optional[List[Any]] = None,
     tools: Optional[List[Any]] = None,
     dtmf: bool = False,
+    warm_transfer: bool = False,
+    bridge_timeout: Optional[int] = None,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler that connects the caller to a Google Gemini Live model.
 
@@ -107,7 +122,12 @@ def gemini_live(
     :func:`katcloud.voice.openai_realtime`: your own functions the model may
     call, a ``hang_up`` tool (on by default), a ``transfer_call`` tool and a
     ``send_dtmf`` tool. Keys the caller presses reach the model as text.
+    ``warm_transfer`` and ``bridge_timeout`` work as in ``openai_realtime``:
+    the model is asked to say its summary to the staff member alone (Gemini
+    cannot be given words to speak verbatim), and the caller is connected once
+    that turn has played.
     """
+    _check_warm(warm_transfer, bridge_timeout)
 
     async def handler(call: Any) -> None:
         model_ws = await _ws.connect("%s%skey=%s" % (url, "&" if "?" in url else "?", api_key), ssl=ssl)
@@ -120,7 +140,8 @@ def gemini_live(
             config["generationConfig"]["speechConfig"] = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}
         if setup:
             _merge(config, setup)
-        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
+        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf, warm=warm_transfer, bridge_timeout=bridge_timeout)
+        brief = {"v": False}  # the briefing turn was asked for and has not ended yet
         if toolbox.specs:
             declarations = []
             for spec in toolbox.specs:
@@ -144,11 +165,16 @@ def gemini_live(
                     result = await toolbox.phone_event(event)
                     if result == "end":
                         return
-                    if result == "transfer_failed":
-                        await say(TRANSFER_FAILED)
-                    elif result == "dtmf":
+                    if result == "briefing":
+                        # Only the staff member hears the model now. Bridge once this turn has played.
+                        brief["v"] = True
+                        await say(briefing_note(toolbox.summary))
+                    elif result == "transfer_failed":
+                        brief["v"] = False
+                        await say(transfer_failed_note(event))
+                    elif result == "dtmf" and not call.briefing:
                         await say(key_pressed(event.digit))
-                elif event.payload:
+                elif _for_model(call, event):
                     pcm = _g711_to_pcm(call, event.audio)
                     await model_ws.send(
                         _dumps(
@@ -184,6 +210,9 @@ def gemini_live(
                             toolbox.spawn(answer(fc))
                 if content.get("turnComplete"):
                     await toolbox.turn_done()
+                    if brief["v"]:
+                        brief["v"] = False
+                        await toolbox.briefed()
                 await _notify(on_event, call, event)
 
         try:
@@ -241,6 +270,8 @@ def elevenlabs_agent(
     transfer_to: Optional[List[Any]] = None,
     tools: Optional[List[Any]] = None,
     dtmf: bool = False,
+    warm_transfer: bool = False,
+    bridge_timeout: Optional[int] = None,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler that connects the caller to an ElevenLabs agent.
 
@@ -261,7 +292,14 @@ def elevenlabs_agent(
     ``dtmf=True`` runs a client tool named ``send_dtmf`` (argument ``digits``)
     that presses keypad keys; add that client tool to the agent. Keys the
     caller presses are sent to the agent as a user message.
+
+    ``warm_transfer=True``: a warm transfer, as in ``openai_realtime``. Give the
+    agent's ``transfer_call`` client tool a ``summary`` parameter (a short
+    briefing for the staff member). When the staff member answers, the agent
+    is asked by a user message to say the summary to them alone; once its
+    speech has stopped for 1.5 s, the caller is connected.
     """
+    _check_warm(warm_transfer, bridge_timeout)
 
     async def handler(call: Any) -> None:
         from .voice import pcm16_to_ulaw, resample_pcm16, ulaw_to_pcm16
@@ -284,7 +322,9 @@ def elevenlabs_agent(
             _merge(first, init)
         formats = {"in": "pcm_16000", "out": "pcm_16000"}
         ready = asyncio.Event()
-        toolbox = Toolbox(call, tools, hangup, transfer_to, quiet_seconds=1.5, dtmf=dtmf)
+        toolbox = Toolbox(
+            call, tools, hangup, transfer_to, quiet_seconds=1.5, dtmf=dtmf, warm=warm_transfer, bridge_timeout=bridge_timeout
+        )
         agent_left = {"v": False}
 
         async def answer(tc: Dict[str, Any]) -> None:
@@ -313,16 +353,21 @@ def elevenlabs_agent(
             async for event in call:
                 if event.type == "media" and agent_left["v"]:
                     continue  # only waiting for the agent's last words to play
-                if event.type == "media" and event.payload and ready.is_set():
+                if event.type == "media" and _for_model(call, event) and ready.is_set():
                     chunk = to_model(event.audio)
                     await model_ws.send(_dumps({"user_audio_chunk": base64.b64encode(chunk).decode("ascii")}))
                 elif event.type != "media":
                     result = await toolbox.phone_event(event)
                     if result == "end":
                         return
-                    if result == "transfer_failed":
-                        await model_ws.send(_dumps({"type": "user_message", "text": TRANSFER_FAILED}))
-                    elif result == "dtmf" and ready.is_set() and not agent_left["v"]:
+                    if result == "briefing":
+                        # Only the staff member hears the agent now. It reports no end of turn: bridge once it is quiet.
+                        since = time.monotonic()
+                        await model_ws.send(_dumps({"type": "user_message", "text": briefing_note(toolbox.summary)}))
+                        toolbox.spawn(toolbox.briefed_when_quiet(since))
+                    elif result == "transfer_failed":
+                        await model_ws.send(_dumps({"type": "user_message", "text": transfer_failed_note(event)}))
+                    elif result == "dtmf" and ready.is_set() and not agent_left["v"] and not call.briefing:
                         await model_ws.send(_dumps({"type": "user_message", "text": key_pressed(event.digit)}))
 
         async def model_to_phone() -> None:
@@ -397,6 +442,8 @@ def deepgram_agent(
     transfer_to: Optional[List[Any]] = None,
     tools: Optional[List[Any]] = None,
     dtmf: bool = False,
+    warm_transfer: bool = False,
+    bridge_timeout: Optional[int] = None,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler that connects the caller to a Deepgram Voice Agent.
 
@@ -409,7 +456,11 @@ def deepgram_agent(
     :func:`katcloud.voice.openai_realtime`: your own functions the model may
     call, a ``hang_up`` tool (on by default), a ``transfer_call`` tool and a
     ``send_dtmf`` tool. Keys the caller presses reach the agent as text.
+    ``warm_transfer`` and ``bridge_timeout`` work as in ``openai_realtime``:
+    the agent speaks the summary word for word (``InjectAgentMessage``) to the
+    staff member alone, and the caller is connected once it has played.
     """
+    _check_warm(warm_transfer, bridge_timeout)
 
     async def handler(call: Any) -> None:
         encoding = "alaw" if call.codec == "PCMA" else "mulaw"
@@ -428,7 +479,7 @@ def deepgram_agent(
         }
         if greeting:
             config["agent"]["greeting"] = greeting
-        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
+        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf, warm=warm_transfer, bridge_timeout=bridge_timeout)
         if toolbox.specs:
             # The think model is a text model: hang_up / transfer_call carry the last words (see pipeline).
             config["agent"]["think"]["functions"] = toolbox.spoken_specs
@@ -437,7 +488,8 @@ def deepgram_agent(
         ready = asyncio.Event()
         # spoke: the agent said something since the caller's last words.
         # goodbye: the last words the SDK asked the agent to say, until they have been spoken.
-        turn: Dict[str, Any] = {"spoke": False, "goodbye": None, "speaking": False}
+        # briefing: the summary was given to the agent to say to the staff member, until it has been spoken.
+        turn: Dict[str, Any] = {"spoke": False, "goodbye": None, "speaking": False, "briefing": False}
 
         async def answer(fc: Dict[str, Any]) -> None:
             output = await toolbox.run(fc["name"], fc.get("arguments"))
@@ -457,15 +509,20 @@ def deepgram_agent(
         async def phone_to_model() -> None:
             async for event in call:
                 if event.type == "media":
-                    if event.payload and ready.is_set():
+                    if _for_model(call, event) and ready.is_set():
                         await model_ws.send(event.audio)
                     continue
                 result = await toolbox.phone_event(event)
                 if result == "end":
                     return
-                if result == "transfer_failed":
-                    await model_ws.send(_dumps({"type": "InjectUserMessage", "content": TRANSFER_FAILED}))
-                elif result == "dtmf" and ready.is_set():
+                if result == "briefing":
+                    # Only the staff member hears the agent now: it says the summary word for word, then we bridge.
+                    turn["briefing"] = True
+                    await model_ws.send(_dumps({"type": "InjectAgentMessage", "message": toolbox.summary}))
+                elif result == "transfer_failed":
+                    turn["briefing"] = False
+                    await model_ws.send(_dumps({"type": "InjectUserMessage", "content": transfer_failed_note(event)}))
+                elif result == "dtmf" and ready.is_set() and not call.briefing:
                     await model_ws.send(_dumps({"type": "InjectUserMessage", "content": key_pressed(event.digit)}))
 
         async def model_to_phone() -> None:
@@ -497,6 +554,14 @@ def deepgram_agent(
                                 await act(fc)
                             else:
                                 toolbox.spawn(answer(fc))
+                elif kind == "InjectionRefused" and turn["briefing"]:
+                    # The agent would not say the summary: connect the caller without a briefing.
+                    toolbox.trace.event("briefing refused", 30)
+                    turn["briefing"] = False
+                    await toolbox.briefed()
+                elif kind == "AgentAudioDone" and turn["briefing"]:
+                    turn["briefing"] = False
+                    await toolbox.briefed()
                 elif kind == "InjectionRefused":
                     if turn["goodbye"]:
                         # Not said: act after the next turn ends, or once the line has been quiet for a while.
