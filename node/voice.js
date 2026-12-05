@@ -393,7 +393,11 @@ export function resamplePcm16(pcm, fromRate, toRate) {
 
 const END = Symbol('end');
 
-/** One message from KAT Cloud: media, dtmf, mark, transfer.ringing/answered/failed or stop. */
+/**
+ * One message from KAT Cloud: media, dtmf, mark, transfer.ringing/answered/failed or stop. For `media`,
+ * `track` says whose audio it is: 'inbound' (the caller) or 'agent' (the staff member, while you brief them
+ * during a warm transfer).
+ */
 export class StreamEvent {
   constructor(type, data, payload) {
     this.type = type;
@@ -410,6 +414,18 @@ export class StreamEvent {
   get name() {
     return this.data?.mark?.name ?? null;
   }
+  /** 'inbound' (caller) or 'agent' (staff during a warm transfer) for `media`; null otherwise. */
+  get track() {
+    return this.type === 'media' ? this.data?.media?.track || 'inbound' : null;
+  }
+}
+
+/** A warm transfer's bridge timeout: a whole number of seconds from 1 to 120. Throws otherwise. */
+export function _checkBridgeTimeout(seconds) {
+  if (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 1 || seconds > 120) {
+    throw new RangeError(`bridgeTimeoutSec must be a whole number of seconds from 1 to 120, not ${JSON.stringify(seconds)}`);
+  }
+  return seconds;
 }
 
 /** A phone call connected to your server. Iterate it with `for await` to receive events. */
@@ -431,6 +447,9 @@ export class Call {
     const encoding = start.mediaFormat?.encoding || 'audio/x-mulaw';
     this.codec = encoding.includes('alaw') ? 'PCMA' : 'PCMU';
     this.ended = false;
+    // True while a warm transfer is in its briefing phase: from `transfer.answered` (mode warm) until the call
+    // is bridged (`stop`) or comes back (`transfer.failed`). Audio you send then reaches only the staff member.
+    this.briefing = false;
   }
 
   /** True for the console's connection test (no real caller). */
@@ -439,6 +458,10 @@ export class Call {
   }
 
   _push(event) {
+    if (event !== END) {
+      if (event.type === 'transfer.answered') this.briefing = event.data?.transfer?.mode === 'warm';
+      else if (event.type === 'transfer.failed' || event.type === 'stop') this.briefing = false;
+    }
     if (event !== END && event.type === 'media') {
       if (this._pendingMedia >= 500) return; // 10 s behind: drop instead of growing
       this._pendingMedia++;
@@ -462,9 +485,12 @@ export class Call {
     }
   }
 
-  /** Just the caller's audio chunks (raw G.711, 160 bytes per 20 ms). */
+  /**
+   * Just the caller's audio chunks (raw G.711, 160 bytes per 20 ms). The staff member's audio during a warm
+   * transfer (`track === 'agent'`) is left out; iterate the call itself to receive it.
+   */
   async *audio() {
-    for await (const event of this) if (event.type === 'media') yield event.audio;
+    for await (const event of this) if (event.type === 'media' && event.track !== 'agent') yield event.audio;
   }
 
   /** The caller's audio as 16-bit little-endian PCM, 8 kHz mono. */
@@ -507,12 +533,37 @@ export class Call {
   /**
    * Hand the call to a person (inbound calls only). Targets are numbers or `{ number, timeoutSec }`.
    * `onFail: 'resume'` returns to this stream when nobody answers.
+   *
+   * `warm: true`: a warm transfer. When the staff member answers, `transfer.answered` arrives
+   * (`mode: 'warm'`) and the caller hears hold music; from then on the audio you send reaches only the staff
+   * member, and theirs arrives as `media` with `track === 'agent'`. Brief them, then `bridgeTransfer()` to
+   * connect the caller, or `cancelTransfer()` to hang up on the staff member and carry on with the caller.
+   * `bridgeTimeoutSec` (1-120, 30 when left out): KAT connects them by itself when you have not bridged by then.
    */
-  transfer(targets, { onFail = 'hangup' } = {}) {
+  transfer(targets, { onFail = 'hangup', warm = false, bridgeTimeoutSec } = {}) {
     const list = (Array.isArray(targets) ? targets : [targets]).map((t) =>
       typeof t === 'object' ? t : { number: String(t) },
     );
-    return this._send({ event: 'transfer', transfer: { targets: list, onFail } });
+    const body = { targets: list, onFail };
+    if (warm) {
+      body.mode = 'warm';
+      if (bridgeTimeoutSec !== undefined && bridgeTimeoutSec !== null) body.bridgeTimeoutSec = _checkBridgeTimeout(bridgeTimeoutSec);
+    }
+    return this._send({ event: 'transfer', transfer: body });
+  }
+  /**
+   * Warm transfer: connect the caller to the staff member you have briefed. Send it after
+   * `transfer.answered`; earlier it is ignored. The stream then ends (`stop`), as with a direct transfer.
+   */
+  bridgeTransfer() {
+    return this._send({ event: 'transfer.bridge' });
+  }
+  /**
+   * Warm transfer: hang up on the staff member; the caller comes back to this stream. A `transfer.failed`
+   * event follows (`reason: 'CANCELLED'`, `resumed: true`).
+   */
+  cancelTransfer() {
+    return this._send({ event: 'transfer.cancel' });
   }
   /** End the call (closes the stream). */
   hangup() {
@@ -705,11 +756,30 @@ const ACTION_SPECS = {
   ),
 };
 
+// transfer_call for a warm transfer: the model also writes what the staff member hears before the caller is put through.
+const WARM_TRANSFER_SPEC = {
+  name: 'transfer_call',
+  description: ACTION_SPECS.transfer_call.description,
+  parameters: {
+    type: 'object',
+    properties: {
+      message: ACTION_SPECS.transfer_call.parameters.properties.message,
+      summary: {
+        type: 'string',
+        description:
+          'A short briefing for the staff member, spoken only to them before the caller is connected: ' +
+          "who is calling and what they need, in one or two sentences, in the caller's language.",
+      },
+    },
+    required: ['message', 'summary'],
+  },
+};
+
 /** The `message` argument of a hang_up / transfer_call call ('' when there is none). */
-function lastWords(args) {
+function lastWords(args, key = 'message') {
   try {
     if (typeof args === 'string') args = args.trim() ? JSON.parse(args) : {};
-    return String(args?.message || '').trim();
+    return String(args?.[key] || '').trim();
   } catch {
     return '';
   }
@@ -729,6 +799,15 @@ const DTMF_TOOL = {
 };
 const DTMF_MAX = 20;
 const TRANSFER_FAILED = '(System: the transfer failed, nobody answered. Tell the caller.)';
+const WARM_AGENT_HANGUP = '(System: the staff member hung up before the caller was connected. Tell the caller.)';
+const WARM_TRANSFER_FAILED = '(System: the transfer failed, the caller was not connected. Tell the caller.)';
+
+/** What the model is told after a `transfer.failed` event. */
+function transferFailedNote(event) {
+  const info = event?.data?.transfer ?? {};
+  if (info.mode !== 'warm') return TRANSFER_FAILED;
+  return info.reason === 'AGENT_HANGUP' ? WARM_AGENT_HANGUP : WARM_TRANSFER_FAILED;
+}
 
 /** What the model is told when the caller presses a key. */
 const keyPressed = (digit) => `(The caller pressed ${digit} on the keypad.)`;
@@ -748,7 +827,7 @@ export function _checkDigits(digits) {
  * have played. A tool is `{ name, description?, parameters?, handler(args, call) }`.
  */
 class Toolbox {
-  constructor(call, { tools, hangup = true, transferTo, dtmf = false } = {}, quietMs = 8000) {
+  constructor(call, { tools, hangup = true, transferTo, dtmf = false, _warm = false, bridgeTimeoutSec } = {}, quietMs = 8000) {
     this.call = call;
     this.trace = traceOf(call);
     this.transferTo = transferTo ?? [];
@@ -766,6 +845,10 @@ class Toolbox {
     this.pending = null;
     this.lastAudio = Date.now();
     this.timer = null;
+    // warm transfer (pipeline only): the model's briefing for the staff member, spoken before bridging
+    this.warm = Boolean(_warm);
+    this.bridgeTimeoutSec = bridgeTimeoutSec;
+    this.summary = '';
   }
 
   /** `{ name, description, parameters }` for every tool, your own first. */
@@ -781,7 +864,8 @@ class Toolbox {
 
   /** Like `specs`, but the built-in hang_up / transfer_call take the last words as `message`. */
   get spokenSpecs() {
-    return this.specs.map((s) => (this.isAction(s.name) ? { ...ACTION_SPECS[s.name] } : s));
+    const spoken = (name) => ({ ...(this.warm && name === 'transfer_call' ? WARM_TRANSFER_SPEC : ACTION_SPECS[name]) });
+    return this.specs.map((s) => (this.isAction(s.name) ? spoken(s.name) : s));
   }
 
   knows(name) {
@@ -819,6 +903,7 @@ class Toolbox {
   async run(name, args) {
     if (this.isAction(name)) {
       this.pending = name;
+      if (name === 'transfer_call') this.summary = this.warm ? lastWords(args, 'summary') : '';
       this.trace.event(`${name} requested`);
       this.timer ??= setInterval(() => {
         // fallback for models that do not report the end of a turn
@@ -861,7 +946,10 @@ class Toolbox {
     this.call.mark(MARK_PREFIX + action);
   }
 
-  /** Handle a non-audio event from the phone. Returns 'end', 'transfer_failed', 'dtmf' or null. */
+  /**
+   * Handle a non-audio event from the phone. Returns 'end', 'transfer_failed', 'dtmf', 'briefing' (a warm
+   * transfer was answered: speak `summary`, then `briefed()`) or null.
+   */
   phoneEvent(event) {
     if (event.type === 'stop') return 'end';
     if (event.type === 'dtmf' && event.digit) {
@@ -873,13 +961,29 @@ class Toolbox {
       return 'end'; // the handler returns = hang up
     }
     if (event.type === 'mark' && event.name === MARK_PREFIX + 'transfer_call') {
-      this.trace.event('transferring', { numbers: this.transferTo.length });
-      this.call.transfer(this.transferTo, { onFail: 'resume' });
+      const warm = this.warm && Boolean(this.summary); // nothing to tell the staff member: a direct transfer
+      this.trace.event('transferring', { numbers: this.transferTo.length, warm });
+      if (warm) this.call.transfer(this.transferTo, { onFail: 'resume', warm: true, bridgeTimeoutSec: this.bridgeTimeoutSec });
+      else this.call.transfer(this.transferTo, { onFail: 'resume' });
+    } else if (event.type === 'transfer.answered' && this.warm && event.data?.transfer?.mode === 'warm') {
+      this.trace.event('briefing the staff member');
+      return 'briefing';
+    } else if (event.type === 'mark' && event.name === MARK_PREFIX + 'bridge') {
+      if (this.call.briefing) {
+        // not after the staff member hung up in the meantime
+        this.trace.event('bridging');
+        this.call.bridgeTransfer();
+      }
     } else if (event.type === 'transfer.failed') {
       this.trace.event('transfer failed', {}, 'warn');
       return 'transfer_failed';
     }
     return null;
+  }
+
+  /** The briefing has been sent: connect the caller once it has played. */
+  briefed() {
+    this.call.mark(MARK_PREFIX + 'bridge');
   }
 
   close() {
@@ -1340,7 +1444,15 @@ export function deepgramAgent(opts) {
 }
 
 // Internals shared with voice-pipeline.js.
-export { Toolbox as _Toolbox, TRANSFER_FAILED as _TRANSFER_FAILED, keyPressed as _keyPressed, lastWords as _lastWords };
+export {
+  Toolbox as _Toolbox,
+  TRANSFER_FAILED as _TRANSFER_FAILED,
+  WARM_AGENT_HANGUP as _WARM_AGENT_HANGUP,
+  WARM_TRANSFER_FAILED as _WARM_TRANSFER_FAILED,
+  keyPressed as _keyPressed,
+  lastWords as _lastWords,
+  transferFailedNote as _transferFailedNote,
+};
 export {
   VoiceServiceError,
   deepgramStt,

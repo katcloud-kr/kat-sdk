@@ -11,9 +11,10 @@ import {
   pcm16ToUlaw,
   resamplePcm16,
   _Toolbox as Toolbox,
-  _TRANSFER_FAILED as TRANSFER_FAILED,
+  _checkBridgeTimeout as checkBridgeTimeout,
   _keyPressed as keyPressed,
   _lastWords as lastWords,
+  _transferFailedNote as transferFailedNote,
 } from './voice.js';
 
 /** A speech or model service answered with an error. */
@@ -377,16 +378,25 @@ export function _dropUnansweredToolCalls(history) {
  * `greeting` is spoken word for word. The caller can interrupt: speech stops and the model answers what was
  * said. `tools`, `hangup` and `transferTo` work as in `openaiRealtime`. `dtmf: true` adds a `send_dtmf`
  * tool that presses keypad keys. Keys the caller presses stop the current answer and reach the model as a
- * user message (`(The caller pressed 1 on the keypad.)`). `onEvent(call, event)` receives
- * `{ type: 'transcript' | 'dtmf' | 'speech' | 'tool_call' | 'error', ... }`.
+ * user message (`(The caller pressed 1 on the keypad.)`).
+ *
+ * `warmTransfer: true` makes `transfer_call` a warm transfer: the model also writes a short `summary` for the
+ * staff member; when they answer, the summary is spoken to them alone (the caller hears hold music) and the
+ * caller is connected once it has played. If the staff member hangs up first, the caller comes back to the
+ * model. `bridgeTimeoutSec` (1-120, KAT's default 30) connects them anyway when the briefing takes longer.
+ * `onEvent(call, event)` receives `{ type: 'transcript' | 'dtmf' | 'speech' | 'briefing' | 'tool_call' |
+ * 'error', ... }`.
  * @param {{ stt: object, llm: object, tts: object, instructions: string, greeting?: string, tools?: object[],
  *   hangup?: boolean, transferTo?: Array<string | { number: string, timeoutSec?: number }>,
- *   onEvent?: (call: any, event: any) => any, maxToolRounds?: number, dtmf?: boolean }} opts
+ *   onEvent?: (call: any, event: any) => any, maxToolRounds?: number, dtmf?: boolean,
+ *   warmTransfer?: boolean, bridgeTimeoutSec?: number }} opts
  */
 export function pipeline(opts) {
   const { stt, llm, tts, instructions, greeting, onEvent, maxToolRounds = 5 } = opts;
+  const warm = Boolean(opts.warmTransfer);
+  if (warm && opts.bridgeTimeoutSec !== undefined && opts.bridgeTimeoutSec !== null) checkBridgeTimeout(opts.bridgeTimeoutSec);
   return async (call) => {
-    const toolbox = new Toolbox(call, opts);
+    const toolbox = new Toolbox(call, { ...opts, _warm: warm });
     const specs = toolbox.spokenSpecs;
     const history = [{ role: 'system', content: instructions }];
     const session = await stt.connect(call);
@@ -398,9 +408,9 @@ export function pipeline(opts) {
     const trace = toolbox.trace;
     const timing = { since: null, span: null };
 
-    const speak = async (text, signal) => {
+    const speak = async (text, signal, kind = 'speech') => {
       if (!text.trim() || signal.aborted) return;
-      await notify({ type: 'speech', text });
+      await notify({ type: kind, text });
       trace.debug(`saying ${JSON.stringify(text)}`);
       for await (const audio of tts.stream(text, call, signal)) {
         if (signal.aborted) return;
@@ -502,6 +512,16 @@ export function pipeline(opts) {
       history.push({ role: 'assistant', content: greeting });
     };
 
+    // Warm transfer answered: only the staff member hears this. Bridge once it has played.
+    const brief = async (signal) => {
+      try {
+        await speak(toolbox.summary, signal, 'briefing');
+      } catch (error) {
+        if (!signal.aborted) await notify({ type: 'error', error });
+      }
+      if (!signal.aborted) toolbox.briefed();
+    };
+
     const interrupt = async () => {
       const running = current;
       current = null;
@@ -522,16 +542,19 @@ export function pipeline(opts) {
     const phoneToStt = async () => {
       for await (const event of call) {
         if (event.type === 'media') {
-          if (event.payload) session.send(event.audio);
+          if (event.payload && event.track !== 'agent') session.send(event.audio); // the staff member's words are not for the model
           continue;
         }
         const result = toolbox.phoneEvent(event);
         if (result === 'end') return;
-        if (result === 'transfer_failed') {
+        if (result === 'briefing') {
           await interrupt();
-          history.push({ role: 'user', content: TRANSFER_FAILED });
+          start(brief);
+        } else if (result === 'transfer_failed') {
+          await interrupt();
+          history.push({ role: 'user', content: transferFailedNote(event) });
           start(respond);
-        } else if (result === 'dtmf' && toolbox.pending === null) {
+        } else if (result === 'dtmf' && toolbox.pending === null && !call.briefing) {
           await notify({ type: 'dtmf', digit: event.digit });
           if (current && !current.finished) {
             await interrupt(); // a key press cuts the answer off, like speech does
@@ -544,6 +567,7 @@ export function pipeline(opts) {
     };
     const sttToModel = async () => {
       for await (const [kind, value] of session.events()) {
+        if (call.briefing) continue; // the caller is on hold
         if (kind === 'speech_started') {
           if (toolbox.pending === null) {
             await interrupt(); // the caller talks over us: stop speaking

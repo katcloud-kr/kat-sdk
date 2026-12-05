@@ -277,11 +277,13 @@ class FakePhone:
 
     # ---- acting as the caller
 
-    async def send_audio(self, audio: bytes, *, realtime: bool = True) -> None:
+    async def send_audio(self, audio: bytes, *, realtime: bool = True, track: str = "inbound") -> None:
         """Send the caller's audio (G.711 in the call's codec) in 20 ms frames.
 
         With ``realtime`` (the default) the frames are paced like a real call,
         20 ms apart; ``realtime=False`` sends them all at once.
+        ``track="agent"`` sends it as the staff member's voice during a warm
+        transfer instead.
         """
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -295,7 +297,7 @@ class FakePhone:
             self._chunk += 1
             frame = audio[at : at + FRAME_BYTES]
             media = {
-                "track": "inbound",
+                "track": track,
                 "chunk": str(self._chunk),
                 "timestamp": str(int((time.monotonic() - self._started) * 1000)),
                 "payload": base64.b64encode(frame).decode("ascii"),
@@ -305,12 +307,13 @@ class FakePhone:
             except _ws.WebSocketClosed:
                 return
 
-    async def send_pcm16(self, pcm: bytes, sample_rate: int = 8000, *, realtime: bool = True) -> None:
+    async def send_pcm16(self, pcm: bytes, sample_rate: int = 8000, *, realtime: bool = True, track: str = "inbound") -> None:
         """Send the caller's audio as 16-bit little-endian mono PCM (converted to the call's codec)."""
         from .voice import pcm16_to_alaw, pcm16_to_ulaw, resample_pcm16
 
         pcm = resample_pcm16(pcm, sample_rate, 8000)
-        await self.send_audio(pcm16_to_alaw(pcm) if self.codec == "PCMA" else pcm16_to_ulaw(pcm), realtime=realtime)
+        encoded = pcm16_to_alaw(pcm) if self.codec == "PCMA" else pcm16_to_ulaw(pcm)
+        await self.send_audio(encoded, realtime=realtime, track=track)
 
     async def send_file(self, path: str, *, realtime: bool = True) -> None:
         """Send a recording: a WAV file (16-bit PCM at any rate, or 8 kHz G.711, mono) or raw G.711 bytes."""
@@ -343,6 +346,22 @@ class FakePhone:
         key = event.split(".")[0]
         message[key] = dict(data or {})
         await self._send(message)
+
+    async def answer_transfer(
+        self, number: str = "01012345678", *, warm: bool = False, bridge_timeout: int = 30, index: int = 0
+    ) -> None:
+        """A staff member answers the transfer: ``transfer.answered``.
+
+        With ``warm=True`` it is a warm transfer's answer (``mode: "warm"``):
+        the handler is now briefing the staff member. Reply with
+        ``send_audio(..., track="agent")`` for their voice, and
+        ``send_event("transfer.failed", {"reason": "AGENT_HANGUP", "mode": "warm", "resumed": True})``
+        or :meth:`hangup` (``stop``, as after a bridge) to end the briefing.
+        """
+        data: Dict[str, Any] = {"number": number, "index": index}
+        if warm:
+            data.update(mode="warm", bridgeTimeoutSec=bridge_timeout)
+        await self.send_event("transfer.answered", data)
 
     async def hangup(self) -> None:
         """The caller hangs up: send ``stop`` and close the connection."""

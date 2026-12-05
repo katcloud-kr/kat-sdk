@@ -247,9 +247,10 @@ export class FakePhone {
 
   /**
    * Send the caller's audio (G.711 in the call's codec) in 20 ms frames, paced like a real call.
-   * `realtime: false` sends them all at once.
+   * `realtime: false` sends them all at once. `track: 'agent'` sends it as the staff member's voice during a
+   * warm transfer instead.
    */
-  async sendAudio(audio, { realtime = true } = {}) {
+  async sendAudio(audio, { realtime = true, track = 'inbound' } = {}) {
     audio = Buffer.from(audio);
     const started = Date.now();
     for (let n = 0, at = 0; at < audio.length; n++, at += FRAME_BYTES) {
@@ -260,7 +261,7 @@ export class FakePhone {
       }
       this._chunk++;
       const media = {
-        track: 'inbound',
+        track,
         chunk: String(this._chunk),
         timestamp: String(Date.now() - this._started),
         payload: audio.subarray(at, at + FRAME_BYTES).toString('base64'),
@@ -302,6 +303,16 @@ export class FakePhone {
   /** Send any other event, for example `sendEvent('transfer.failed', { reason: 'NO_ANSWER' })`. */
   sendEvent(event, data = {}) {
     return this._send({ event, [event.split('.')[0]]: { ...data } });
+  }
+
+  /**
+   * A staff member answers the transfer: `transfer.answered`. With `warm: true` it is a warm transfer's answer
+   * (`mode: 'warm'`): the handler is now briefing the staff member. Reply with `sendAudio(..., { track: 'agent' })`
+   * for their voice, and `sendEvent('transfer.failed', { reason: 'AGENT_HANGUP', mode: 'warm', resumed: true })`
+   * or `hangup()` (`stop`, as after a bridge) to end the briefing.
+   */
+  answerTransfer({ number = '01012345678', index = 0, warm = false, bridgeTimeoutSec = 30 } = {}) {
+    return this.sendEvent('transfer.answered', { number, index, ...(warm ? { mode: 'warm', bridgeTimeoutSec } : {}) });
   }
 
   /** The caller hangs up: send `stop` and close the connection. */

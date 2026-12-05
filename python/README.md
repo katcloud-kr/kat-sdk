@@ -103,7 +103,7 @@ MediaStreamServer(handle, port=8080, secret="whsec_...").run()
 ```
 
 - 받는 것: `media`(상대 음성, G.711 8kHz, 20ms 에 160바이트), `dtmf`, `mark`, `transfer.*`, `stop`
-- 보내는 것: `call.send_audio(bytes)`, `call.send_pcm16(pcm, sample_rate)`, `call.mark(name)`, `call.clear()`(끼어들기), `call.send_dtmf("1#")`, `call.transfer("01012345678", on_fail="resume")`, `call.hangup()`
+- 보내는 것: `call.send_audio(bytes)`, `call.send_pcm16(pcm, sample_rate)`, `call.mark(name)`, `call.clear()`(끼어들기), `call.send_dtmf("1#")`, `call.transfer("01012345678", on_fail="resume")`, `call.bridge_transfer()`·`call.cancel_transfer()`(안내 후 넘기기, 아래), `call.hangup()`
 - 음성 변환: `ulaw_to_pcm16`, `pcm16_to_ulaw`, `alaw_to_pcm16`, `pcm16_to_alaw`, `resample_pcm16`
 - `handle` 이 끝나면 전화를 끊습니다. `secret` 을 넣으면 KAT Cloud 서명이 없는 접속은 거절합니다.
 
@@ -230,6 +230,50 @@ MediaStreamServer(handler, port=8765).run()
 
 각 처리기는 그 회사 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었습니다. 모델 이름과 세부 설정은 인자(`model`, `session`, `setup`, `init`, `settings`)로 바꾸고, `on_event(call, event)` 로 모델이 보내는 이벤트(대화 내용, 도구 호출)를 받습니다. 여기에 없는 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.
 
+### 안내 후 넘기기 (warm transfer)
+
+사람에게 넘길 때 바로 잇지 않고, 직원이 받으면 직원에게만 먼저 용건을 알려 준 뒤 손님과 연결할 수 있습니다. 그동안 손님은 대기음을 듣습니다. 받는 전화에서만 됩니다.
+
+조립형(pipeline)에서는 `warm_transfer=True` 만 주면 됩니다.
+
+```python
+handler = pipeline(
+    stt=openai_stt(api_key=KEY), llm=openai_chat(api_key=KEY), tts=openai_tts(api_key=KEY),
+    instructions="가게 상담원입니다.",
+    transfer_to=["01012345678"],
+    warm_transfer=True,     # 직원에게 요약을 들려준 뒤 연결
+    bridge_timeout=30,      # 선택, 1~120초(기본 30). 그때까지 연결하지 않으면 KAT 가 잇습니다
+)
+```
+
+- `transfer_call` 도구가 손님에게 할 말(`message`)과 함께 직원에게 들려줄 요약(`summary`)을 받습니다. 직원이 받으면 요약을 직원에게만 읽어 주고, 다 재생되면 손님과 연결합니다.
+- 연결 전에 직원이 끊으면 손님은 모델에게 돌아오고, 모델은 그 사실을 듣고 손님에게 알립니다. 아무도 받지 않을 때도 지금처럼 모델에게 돌아옵니다.
+- 모델이 요약 없이 넘기면 바로 넘기기로 처리합니다. 직원의 말은 모델에게 보내지 않습니다. `on_event` 로 직원에게 한 말이 `briefing` 으로 옵니다.
+- 음성 모델 처리기(`openai_realtime`, `gemini_live`, `elevenlabs_agent`, `deepgram_agent`)는 아직 안내 후 넘기기를 하지 않습니다. 필요하면 아래처럼 `call` 로 직접 합니다.
+
+직접 다룰 때:
+
+```python
+async def handle(call):
+    await call.transfer("01012345678", on_fail="resume", warm=True, bridge_timeout=30)
+    async for event in call:
+        if event.type == "transfer.answered" and call.briefing:
+            await call.send_audio(briefing_audio)   # 이제 직원에게만 들립니다
+            await call.mark("briefed")
+        elif event.type == "media" and event.track == "agent":
+            pass                                     # 직원의 목소리
+        elif event.type == "mark" and event.name == "briefed":
+            await call.bridge_transfer()             # 손님과 연결, 곧 stop 이 옵니다
+        elif event.type == "transfer.failed":
+            ...                                      # 손님이 돌아왔습니다(직원이 끊음 등)
+```
+
+- `call.transfer(..., warm=True, bridge_timeout=초)`: 직원이 받으면 `transfer.answered`(`mode: "warm"`)가 오고 `call.briefing` 이 `True` 가 됩니다. 이때부터 보내는 소리는 직원에게만 들리고, 직원 목소리는 `track` 이 `"agent"` 인 `media` 로 옵니다. `call.audio()`·`call.pcm16()` 은 손님 소리만 줍니다.
+- `call.bridge_transfer()`: 손님과 직원을 잇습니다. 이후는 바로 넘기기와 같습니다(`stop`). `transfer.answered` 전에 보내면 무시됩니다.
+- `call.cancel_transfer()`: 직원 쪽만 끊고 손님은 이 스트림으로 돌아옵니다.
+- 손님이 돌아오면 `transfer.failed` 가 옵니다. `transfer.reason` 은 `CANCELLED`(취소), `AGENT_HANGUP`(연결 전 직원이 끊음), `WARM_FAILED`(KAT 쪽에서 안내 구간을 만들지 못함)이고 `resumed` 는 `True` 입니다. `on_fail` 과 상관없이 돌아옵니다.
+- `bridge_timeout` 안에 연결하지 않거나 처리기 접속이 끊기면 KAT 가 자동으로 연결합니다.
+
 ### 전화 없이 시험하기
 
 `FakePhone` 은 KAT Cloud 쪽 역할을 대신해 내 `MediaStreamServer` 에 로컬(127.0.0.1)로 접속합니다. 공개 주소, 터널, 실제 전화 없이 처리기를 단위 테스트할 수 있습니다.
@@ -249,6 +293,7 @@ async def test_menu():
 - 접속하면 `connected`, `start` 를 보내고, 처리기가 보낸 메시지는 `phone.messages` 에 순서대로 쌓입니다. 재생한 소리는 `phone.audio`(G.711)·`phone.pcm16`, 누른 키는 `phone.dtmf` 입니다.
 - 소리 보내기: `send_audio(G.711 바이트)`, `send_pcm16(pcm, sample_rate)`, `send_file(경로)`(WAV 16비트 PCM 아무 주파수나 8 kHz G.711, 모노, 또는 G.711 원본), `silence(초)`. `realtime=False` 면 기다리지 않고 한 번에 보냅니다.
 - `press("12#")` 로 키를 누르고, `send_event("transfer.failed", {...})` 로 그 밖의 이벤트를 보냅니다. `hangup()` 은 `stop` 을 보내고 끊습니다(`async with` 를 벗어날 때 자동).
+- 안내 후 넘기기: `answer_transfer("01012345678", warm=True)` 로 직원이 받은 것처럼 하고, `send_audio(..., track="agent")` 로 직원 목소리를 보냅니다. 처리기가 보낸 `transfer.bridge`·`transfer.cancel` 은 `wait_for` 로 확인합니다.
 - `mark` 는 바로 재생이 끝난 것으로 답합니다. 직접 답하려면 `FakePhone(server, auto_mark=False)` 로 만들고 `ack_mark(name)` 을 부릅니다.
 - `wait_for("media")` 는 처리기가 보낸 다음 메시지를 기다립니다(이전에 돌려준 것 다음부터). 조건 함수도 받습니다.
 - `codec="PCMA"`, `direction="outbound"`, `custom_parameters={...}` 로 통화 조건을 바꾸고, 서버에 `secret` 을 걸었다면 같은 값을 `secret=` 으로 주면 KAT Cloud 처럼 서명합니다.
