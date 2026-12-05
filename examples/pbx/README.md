@@ -29,7 +29,7 @@ node examples/node/pbx-trunk.mjs asterisk <groupId> 07012345678 --public-ip 203.
 
 - 트렁크는 프로젝트당 1개입니다. 이미 있으면 허용 IP · 상대 주소만 고칩니다. 비밀번호는 만들 때만 보이므로, 모르면 `--reissue` 로 새로 받습니다(옛 비밀번호는 바로 무효).
 - 받는 전화의 포트 기본값은 Asterisk TLS 5061 · TCP/UDP 5060, FreeSWITCH external 프로필 TLS 5081 · TCP/UDP 5080 입니다. 다르면 `--peer-port` 로 줍니다.
-- 번호별 받는 곳 저장이 `503 KC160` 이면 아직 열리지 않은 것입니다. 그동안은 콘솔에서 번호의 받는 곳을 「SIP 트렁크」로 고르거나 트렁크의 `inboundEnabled` 를 켭니다.
+- 번호별 받는 곳 저장이 `503 KC160` 이면 점검 등으로 서버에서 잠시 꺼 둔 것입니다. 그동안은 콘솔에서 번호의 받는 곳을 「SIP 트렁크」로 고르거나 트렁크의 `inboundEnabled` 를 켭니다.
 - 서버에 묻지 않고 틀만 채워 보려면 `render asterisk` · `render freeswitch` 를 씁니다(예시 값).
 
 ## 꼭 맞춰야 하는 것
