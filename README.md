@@ -11,7 +11,7 @@
 | `python/` | `katcloud` 패키지 — 표준 라이브러리만 사용, Python 3.8+ |
 | `node/` | `@katcloud/sdk` — ESM, 의존성 없음, Node 18+ (내장 `fetch`) |
 | `cli/` | `@katcloud/cli` — `kat` 명령, `@katcloud/sdk` 만 사용 |
-| `examples/` | 웹훅 수신(서명 검증), AI 발신, 문자 발송, MCP 연결, 음성 에이전트(에코, OpenAI Realtime, 조립형), FakePhone 시험 |
+| `examples/` | 웹훅 수신(서명 검증), AI 발신, 문자 발송, MCP 연결, 음성 에이전트(에코, OpenAI Realtime, 조립형), FakePhone 시험, LiveKit · Asterisk · FreeSWITCH SIP 트렁크 연결(`examples/pbx`) |
 
 ## 설치
 

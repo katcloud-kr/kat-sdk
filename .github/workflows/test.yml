@@ -14,3 +14,39 @@ jobs:
         with: { node-version: "20" }
       - run: cd node && node --test test/sdk.test.js test/routes.test.js test/voice.test.js test/voice-tools.test.js test/voice-pipeline.test.js test/voice-mcp.test.js test/voice-anthropic.test.js test/voice-trace.test.js test/voice-tts.test.js test/voice-typecast.test.js test/voice-dtmf.test.js test/voice-fakephone.test.js test/rest.test.js
       - run: node --test examples/node/echo.test.mjs
+  pbx:
+    # examples/pbx: 두 스크립트가 같은 파일을 만드는지, 실제 Asterisk 가 그 설정을 읽는지
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+      - name: render (Python · Node)
+        run: |
+          for k in asterisk freeswitch; do
+            python examples/python/pbx_trunk.py render $k --out out/py/$k
+            node examples/node/pbx-trunk.mjs render $k --out out/node/$k
+          done
+          diff -r out/py out/node
+          if grep -rn '__[A-Z_]*__' out; then echo "채우지 않은 칸이 남았습니다"; exit 1; fi
+      - name: FreeSWITCH XML
+        run: python -c "import glob,xml.dom.minidom as m; fs=glob.glob('out/py/freeswitch/**/*.xml',recursive=True); [m.parse(f) for f in fs]; print(len(fs),'xml ok')"
+      - name: Asterisk reads the config
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q asterisk
+          sudo mkdir -p /etc/asterisk/keys
+          sudo openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=ci \
+            -keyout /etc/asterisk/keys/asterisk.key -out /etc/asterisk/keys/asterisk.crt
+          sudo cp out/py/asterisk/pjsip.conf out/py/asterisk/extensions.conf /etc/asterisk/
+          sudo chown -R asterisk:asterisk /etc/asterisk
+          sudo systemctl restart asterisk
+          for i in $(seq 1 30); do sudo asterisk -rx 'core waitfullybooted' >/dev/null 2>&1 && break; sleep 1; done
+          sudo asterisk -rx 'pjsip show endpoint kat' | tee endpoint.txt
+          grep -Eq '^ *Endpoint: +kat' endpoint.txt
+          sudo asterisk -rx 'pjsip show auth kat-auth' | grep -q tk_example
+          sudo asterisk -rx 'pjsip show transports' | grep -q transport-tls
+          sudo asterisk -rx 'dialplan show from-kat' | tee from-kat.txt
+          grep -q 'Dial(PJSIP/1000,30)' from-kat.txt
+          sudo asterisk -rx 'dialplan show from-internal' | grep -q 'PJSIP/${EXTEN:1}@kat,60'

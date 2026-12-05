@@ -1,0 +1,14 @@
+<!--
+  conf/dialplan/default/kat-outbound.xml — 내선에서 9 + 번호로 걸면 KAT Cloud 로 내보냅니다.
+  __KAT_NUMBER__ 는 내 070 번호입니다.
+-->
+<include>
+  <extension name="kat-outbound">
+    <condition field="destination_number" expression="^9(\d+)$">
+      <action application="set" data="effective_caller_id_number=__KAT_NUMBER__"/>
+      <!-- TLS 구간의 음성은 SRTP(SDES)도 평문 RTP 도 받습니다 -->
+      <action application="set" data="rtp_secure_media=optional"/>
+      <action application="bridge" data="{absolute_codec_string=PCMU,PCMA}sofia/gateway/kat/$1"/>
+    </condition>
+  </extension>
+</include>

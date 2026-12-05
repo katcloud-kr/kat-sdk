@@ -6,6 +6,7 @@ Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 �
 
 - LiveKit 예제: KAT 트렁크를 만들 때 허용 IP 를 넣지 않아 실패하던 문제를 고쳤습니다. LiveKit Cloud SIP 고정 IP 대역을 기본으로 넣고 `KAT_ALLOWED_CIDRS` 로 바꿀 수 있습니다. 실제 LiveKit Cloud 프로젝트로 받는 전화·거는 전화를 시험했습니다.
 - Typecast 음성 합성을 실제 키로 시험했습니다(Python·Node, PCMU·PCMA).
+- Asterisk · FreeSWITCH 예제(`examples/pbx`): 내 교환기를 SIP 트렁크로 KAT 번호에 잇는 설정 파일과, 트렁크를 만들고 그 파일을 채워 주는 Python·Node 스크립트(`pbx_trunk.py` · `pbx-trunk.mjs`).
 
 ## 0.14.0 (2026-12-05)
 
