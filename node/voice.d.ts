@@ -41,6 +41,7 @@ export type StreamEventType =
   | 'mark'
   | 'transfer.ringing'
   | 'transfer.answered'
+  | 'transfer.bridged'
   | 'transfer.failed'
   | 'stop'
   | (string & {});
@@ -51,10 +52,12 @@ export declare class StreamEvent {
   data: Record<string, any>;
   /** Base64 audio as received (`media` only). */
   payload: string | null;
-  /** Caller audio for `media`: raw G.711 in the call's codec. */
+  /** Audio for `media`: raw G.711 in the call's codec. */
   readonly audio: Buffer;
   readonly digit: string | null;
   readonly name: string | null;
+  /** For `media`: 'inbound' (the caller) or 'agent' (the staff member during a warm transfer); null otherwise. */
+  readonly track: 'inbound' | 'agent' | (string & {}) | null;
 }
 
 export type TransferTarget = string | { number: string; timeoutSec?: number };
@@ -71,8 +74,19 @@ export declare class Call implements AsyncIterable<StreamEvent> {
   customParameters: Record<string, any>;
   codec: 'PCMU' | 'PCMA';
   ended: boolean;
+  /**
+   * True while a warm transfer is in its briefing phase: from `transfer.answered` (mode warm) until the call
+   * is bridged (`stop`) or comes back (`transfer.failed`). Audio you send then reaches only the staff member.
+   */
+  briefing: boolean;
+  /**
+   * How the last transfer went: null, 'answered' (direct), 'briefing' (warm, staff answered),
+   * 'bridged:request' / 'bridged:timeout' (warm, caller connected) or 'failed:<reason>'.
+   */
+  transferResult: 'answered' | 'briefing' | 'bridged:request' | 'bridged:timeout' | `failed:${string}` | (string & {}) | null;
   readonly isTest: boolean;
   [Symbol.asyncIterator](): AsyncIterator<StreamEvent>;
+  /** The caller's audio only (the staff member's audio during a warm transfer is left out). */
   audio(): AsyncGenerator<Buffer>;
   pcm16(): AsyncGenerator<Buffer>;
   sendAudio(audio: Uint8Array): boolean;
@@ -81,7 +95,20 @@ export declare class Call implements AsyncIterable<StreamEvent> {
   mark(name: string): boolean;
   clear(): boolean;
   sendDtmf(digits: string): boolean;
-  transfer(targets: TransferTarget | TransferTarget[], opts?: { onFail?: 'hangup' | 'resume' }): boolean;
+  /**
+   * Hand the call to a person (inbound calls only). `warm: true` lets you brief the staff member first: after
+   * `transfer.answered` (mode warm) your audio reaches only them, theirs arrives as `media` with
+   * `track: 'agent'`; then `bridgeTransfer()` or `cancelTransfer()`. `bridgeTimeoutSec` (1-120, default 30):
+   * KAT bridges by itself after that long.
+   */
+  transfer(
+    targets: TransferTarget | TransferTarget[],
+    opts?: { onFail?: 'hangup' | 'resume'; warm?: boolean; bridgeTimeoutSec?: number },
+  ): boolean;
+  /** Warm transfer: connect the caller to the briefed staff member (send after `transfer.answered`). */
+  bridgeTransfer(): boolean;
+  /** Warm transfer: hang up on the staff member; the caller comes back (`transfer.failed`, `CANCELLED`). */
+  cancelTransfer(): boolean;
   hangup(): void;
 }
 
@@ -333,6 +360,10 @@ export type PipelineEvent =
   | { type: 'transcript'; text: string }
   | { type: 'dtmf'; digit: string }
   | { type: 'speech'; text: string }
+  /** Warm transfer: the summary spoken to the staff member before the caller is connected. */
+  | { type: 'briefing'; text: string }
+  /** Warm transfer: the caller and the staff member were connected. */
+  | { type: 'transfer.bridged'; reason: 'request' | 'timeout' | null }
   | { type: 'tool_call'; name: string; arguments: string }
   | { type: 'error'; error: any };
 
@@ -353,6 +384,13 @@ export declare function pipeline(opts: {
   maxToolRounds?: number;
   /** Add a `send_dtmf` tool that presses keypad keys (default false). */
   dtmf?: boolean;
+  /**
+   * Make `transfer_call` a warm transfer (default false): the model also writes a `summary`, which is spoken
+   * only to the staff member when they answer; the caller is connected once it has played.
+   */
+  warmTransfer?: boolean;
+  /** Warm transfer: KAT connects the caller anyway after this many seconds (1-120, default 30). */
+  bridgeTimeoutSec?: number;
 }): CallHandler;
 
 // ---- Testing without a phone
@@ -400,14 +438,19 @@ export declare class FakePhone {
   waitFor(match: string | ((message: Record<string, any>) => boolean), opts?: { timeoutMs?: number }): Promise<Record<string, any>>;
   waitForAudio(seconds?: number, opts?: { timeoutMs?: number }): Promise<Buffer>;
   waitClosed(opts?: { timeoutMs?: number }): Promise<number>;
-  sendAudio(audio: Uint8Array, opts?: { realtime?: boolean }): Promise<void>;
-  sendPcm16(pcm: Uint8Array, sampleRate?: number, opts?: { realtime?: boolean }): Promise<void>;
+  /** `track: 'agent'` sends the staff member's voice during a warm transfer. */
+  sendAudio(audio: Uint8Array, opts?: { realtime?: boolean; track?: 'inbound' | 'agent' }): Promise<void>;
+  sendPcm16(pcm: Uint8Array, sampleRate?: number, opts?: { realtime?: boolean; track?: 'inbound' | 'agent' }): Promise<void>;
   /** A WAV file (16-bit PCM at any rate, or 8 kHz G.711, mono) or raw G.711 bytes. */
   sendFile(path: string, opts?: { realtime?: boolean }): Promise<void>;
   silence(seconds: number, opts?: { realtime?: boolean }): Promise<void>;
   press(digits: string, opts?: { gapMs?: number }): Promise<void>;
   ackMark(name: string): boolean;
   sendEvent(event: string, data?: Record<string, any>): boolean;
+  /** A staff member answers the transfer (`transfer.answered`); `warm: true` for a warm transfer's answer. */
+  answerTransfer(opts?: { number?: string; index?: number; warm?: boolean; bridgeTimeoutSec?: number }): boolean;
+  /** A warm transfer is connected: `transfer.bridged`, then `stop`. */
+  bridged(reason?: 'request' | 'timeout'): Promise<void>;
   hangup(): Promise<void>;
 }
 

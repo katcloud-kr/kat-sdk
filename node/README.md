@@ -36,7 +36,7 @@ await server.start();
 ```
 
 - 받는 것: `media`(상대 음성, G.711 8kHz, 20ms 에 160바이트), `dtmf`, `mark`, `transfer.*`, `stop`
-- 보내는 것: `call.sendAudio(buffer)`, `call.sendPcm16(pcm, sampleRate)`, `call.mark(name)`, `call.clear()`(끼어들기), `call.sendDtmf('1#')`, `call.transfer(['01012345678'], { onFail: 'resume' })`, `call.hangup()`
+- 보내는 것: `call.sendAudio(buffer)`, `call.sendPcm16(pcm, sampleRate)`, `call.mark(name)`, `call.clear()`(끼어들기), `call.sendDtmf('1#')`, `call.transfer(['01012345678'], { onFail: 'resume' })`, `call.bridgeTransfer()`·`call.cancelTransfer()`(안내 후 넘기기, 아래), `call.hangup()`
 - 음성 변환: `ulawToPcm16`, `pcm16ToUlaw`, `alawToPcm16`, `pcm16ToAlaw`, `resamplePcm16`
 - 통화마다 접속이 따로 오고, 서버는 통화마다 처리기를 따로 실행합니다. 동시에 여러 통화가 와도 서로 기다리지 않습니다. 통화별 상태는 처리기 안의 지역 변수에 두세요(모듈 전역 변수에 두면 통화끼리 섞입니다).
 - 함수가 끝나면 전화를 끊습니다. `secret` 을 넣으면 KAT Cloud 서명이 없는 접속은 거절합니다.
@@ -175,6 +175,56 @@ LiveKit Agents 로 만든 에이전트에 KAT Cloud 070 번호를 SIP 트렁크�
 - 번호별 받는 곳: 번호별 받는 곳 저장이 아직 열리지 않은 계정에서는 `503 KC160` 이 나옵니다. 이때는 트렁크의 `inboundEnabled` 를 켜면 받는 곳을 정하지 않은 번호가 모두 이 트렁크로 갑니다(에이전트를 배정한 번호도 넘어갈 수 있으니 콘솔에서 번호별 받는 곳을 확인하세요).
 - 번호별 받는 곳 저장이 아직 열리지 않은 계정이면 예제가 안내를 찍습니다. 콘솔 전화번호 › 번호 상세 › 받는 곳에서 「SIP 트렁크」를 고르거나, 트렁크의 `inboundEnabled` 를 켜면 받는 곳을 정하지 않은 번호가 모두 이 트렁크로 갑니다.
 
+### 안내 후 넘기기 (warm transfer)
+
+사람에게 넘길 때 바로 잇지 않고, 직원이 받으면 직원에게만 먼저 용건을 알려 준 뒤 손님과 연결할 수 있습니다. 그동안 손님은 대기음을 듣습니다. 받는 전화에서만 됩니다.
+
+조립형(pipeline)에서는 `warmTransfer: true` 만 주면 됩니다.
+
+```js
+const handler = pipeline({
+  stt: openaiStt({ apiKey: KEY }), llm: openaiChat({ apiKey: KEY }), tts: openaiTts({ apiKey: KEY }),
+  instructions: '가게 상담원입니다.',
+  transferTo: ['01012345678'],
+  warmTransfer: true,     // 직원에게 요약을 들려준 뒤 연결
+  bridgeTimeoutSec: 30,   // 선택, 1~120초(기본 30). 그때까지 연결하지 않으면 KAT 가 잇습니다
+});
+```
+
+- `transfer_call` 도구가 손님에게 할 말(`message`)과 함께 직원에게 들려줄 요약(`summary`)을 받습니다. 직원이 받으면 요약을 직원에게만 읽어 주고, 다 재생되면 손님과 연결합니다.
+- 연결 전에 직원이 끊으면 손님은 모델에게 돌아오고, 모델은 그 사실을 듣고 손님에게 알립니다. 아무도 받지 않을 때도 지금처럼 모델에게 돌아옵니다.
+- 모델이 요약 없이 넘기면 바로 넘기기로 처리합니다. 직원의 말은 모델에게 보내지 않습니다. `onEvent` 로 직원에게 한 말이 `briefing` 으로, 연결되면 `{ type: 'transfer.bridged', reason: 'request' }` 가 옵니다.
+- 음성 모델 처리기(`openaiRealtime`, `geminiLive`, `elevenlabsAgent`, `deepgramAgent`)는 아직 안내 후 넘기기를 하지 않습니다. 필요하면 아래처럼 `call` 로 직접 합니다.
+
+직접 다룰 때:
+
+```js
+async function handle(call) {
+  call.transfer('01012345678', { onFail: 'resume', warm: true, bridgeTimeoutSec: 30 });
+  for await (const event of call) {
+    if (event.type === 'transfer.answered' && call.briefing) {
+      call.sendAudio(briefingAudio); // 이제 직원에게만 들립니다
+      call.mark('briefed');
+    } else if (event.type === 'media' && event.track === 'agent') {
+      // 직원의 목소리
+    } else if (event.type === 'mark' && event.name === 'briefed') {
+      call.bridgeTransfer(); // 손님과 연결
+    } else if (event.type === 'transfer.bridged') {
+      console.log(call.transferResult); // 'bridged:request', 곧 stop 이 옵니다
+    } else if (event.type === 'transfer.failed') {
+      // 손님이 돌아왔습니다(직원이 끊음 등)
+    }
+  }
+}
+```
+
+- `call.transfer(targets, { warm: true, bridgeTimeoutSec })`: 직원이 받으면 `transfer.answered`(`mode: 'warm'`)가 오고 `call.briefing` 이 `true` 가 됩니다. 이때부터 보내는 소리는 직원에게만 들리고, 직원 목소리는 `track` 이 `'agent'` 인 `media` 로 옵니다. `call.audio()`·`call.pcm16()` 은 손님 소리만 줍니다.
+- `call.bridgeTransfer()`: 손님과 직원을 잇습니다. 이어지면 `transfer.bridged`(`reason: 'request'`)가 오고, 이후는 바로 넘기기와 같습니다(`stop`). `transfer.answered` 전에 보내면 무시됩니다.
+- `call.cancelTransfer()`: 직원 쪽만 끊고 손님은 이 스트림으로 돌아옵니다.
+- 손님이 돌아오면 `transfer.failed` 가 옵니다. `transfer.reason` 은 `CANCELLED`(취소), `AGENT_HANGUP`(연결 전 직원이 끊음), `WARM_FAILED`(KAT 쪽에서 안내 구간을 만들지 못함)이고 `resumed` 는 `true` 입니다. `onFail` 과 상관없이 돌아옵니다.
+- `bridgeTimeoutSec` 안에 연결하지 않으면 KAT 가 자동으로 연결하고 `transfer.bridged`(`reason: 'timeout'`)를 보냅니다. 처리기 접속이 끊겨도 연결합니다(이때는 알림이 없습니다).
+- `call.transferResult`: 마지막 넘기기 결과. `null` → `'answered'`(바로 넘기기)·`'briefing'`(안내 중) → `'bridged:request'`·`'bridged:timeout'` 또는 `'failed:AGENT_HANGUP'` 같은 `'failed:<reason>'`. OpenTelemetry 를 쓰면 통화 span 속성 `katcloud.transfer_result` 로도 남습니다(번호는 남기지 않음).
+
 ### 전화 없이 시험하기
 
 `FakePhone` 은 KAT Cloud 쪽 역할을 대신해 내 `MediaStreamServer` 에 로컬(127.0.0.1)로 접속합니다. 공개 주소, 터널, 실제 전화 없이 처리기를 단위 테스트할 수 있습니다.
@@ -195,6 +245,7 @@ await server.close();
 - 접속하면 `connected`, `start` 를 보내고, 처리기가 보낸 메시지는 `phone.messages` 에 순서대로 쌓입니다. 재생한 소리는 `phone.audio`(G.711)·`phone.pcm16`, 누른 키는 `phone.dtmf` 입니다.
 - 소리 보내기: `sendAudio(G.711 Buffer)`, `sendPcm16(pcm, sampleRate)`, `sendFile(경로)`(WAV 16비트 PCM 아무 주파수나 8 kHz G.711, 모노, 또는 G.711 원본), `silence(초)`. `{ realtime: false }` 면 기다리지 않고 한 번에 보냅니다.
 - `press('12#')` 로 키를 누르고, `sendEvent('transfer.failed', {...})` 로 그 밖의 이벤트를 보냅니다. `hangup()` 은 `stop` 을 보내고 끊습니다.
+- 안내 후 넘기기: `answerTransfer({ number: '01012345678', warm: true })` 로 직원이 받은 것처럼 하고, `sendAudio(..., { track: 'agent' })` 로 직원 목소리를 보냅니다. `bridged('request')` 는 `transfer.bridged` 와 `stop` 을 보냅니다. 처리기가 보낸 `transfer.bridge`·`transfer.cancel` 은 `waitFor` 로 확인합니다.
 - `mark` 는 바로 재생이 끝난 것으로 답합니다. 직접 답하려면 `new FakePhone(server, { autoMark: false })` 로 만들고 `ackMark(name)` 을 부릅니다.
 - `waitFor('media')` 는 처리기가 보낸 다음 메시지를 기다립니다(이전에 돌려준 것 다음부터). 조건 함수도 받습니다.
 - `codec: 'PCMA'`, `direction: 'outbound'`, `customParameters` 로 통화 조건을 바꾸고, 서버에 `secret` 을 걸었다면 같은 값을 `secret` 으로 주면 KAT Cloud 처럼 서명합니다.
