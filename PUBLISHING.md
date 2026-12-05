@@ -87,6 +87,17 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - 코드: `katcloud/_voice_trace.py`, `node/voice-trace.js`. 도구 기록은 Toolbox 에 있어서 네 음성 모델 연결과 pipeline 모두에 적용된다. 차례 span·첫 응답 시간은 pipeline 만.
 - 시험: 가짜 부품으로 로그·span 구조 확인(Python 은 OpenTelemetry 있을 때와 없을 때, Node 는 임시 폴더에 OpenTelemetry 를 깔아 확인). CI 는 Python 만 opentelemetry-sdk 를 깔아 span 까지 본다.
 
+## 0.13.0 (2026-12-05) 메모
+
+- 서버(main bddcdf788 기준)에 이미 있는데 SDK 가 감싸지 않던 REST 기능을 넣었다. 경로·인자·응답 모양은 컨트롤러·DTO·서비스 코드에서 확인했다.
+- 통화 기록 `includeTracks`(화자별 녹음 `customer`·`agent`), 대화 내용·요약 도우미, AI 발신 결과 도우미(`analysisStatus` 는 상세 응답에 있고 요약·대화 내용은 `callHistoryId` 의 통화 기록에서 읽는다), 녹음 내려받기(저장소 주소에는 API 키를 보내지 않음, 403·400 이면 통화 기록을 한 번 더 읽어 새 주소로).
+- 반복자: 통화 기록은 offset(최신 순) 또는 `updatedAfter`(바뀐 순). 서버가 `updatedAt > 값` 이고 시각이 초 단위로 저장돼서, 마지막 시각 1초 전부터 다시 읽고 이미 준 (id, updatedAt) 은 거른다. 한 초에 한 페이지 넘게 몰리면 그 초 안에서만 offset 으로 넘긴다. AI 발신은 `nextCursor`, 알림톡은 offset·`total`.
+- 안내 음성: `PUT`(multipart `file`, 직접 만든 본문, Node 는 내장 FormData)·`GET`(WAV 바이트)·`DELETE`(`direction`). DELETE 는 원래 None 을 돌려줬는데 서버가 설정을 돌려주므로 그대로 돌려준다.
+- 채팅: `POST /chat/media/upload` 는 공개 명세에 있어 넣었다. `POST /chat/preview` 는 서버 코드에서 공개 명세 제외(`ApiExcludeEndpoint`, 웹 채팅 위젯 내부용)라 넣지 않았다.
+- `IncomingCallAnswer`: 서버 응답 해석 코드의 여섯 가지(`ai_agent`·`sip`·`stream`·`forward`·`human`·`reject`). 통화 중 신호는 `reject` 의 `reason: "busy"` 다(따로 `busy` action 은 없다). forward 는 번호 5개, `timeoutSec` 5~60·합계 180, `onFail` 은 보내지 않는다(받기 전 연결이라 hangup 만 됨).
+- 실서버 확인(시험 그룹, 읽기만): 목록 `includeTracks`, 두 반복자(offset·updatedAfter 오름차순), AI 발신 목록 `{items,nextCursor,queuedCount}`·반복·결과 도우미, 알림톡 목록 `{items,total}`, 안내 음성 GET 의 오류 응답. 시험 그룹에 녹음된 통화가 없어 녹음 내려받기·대화 내용은 가짜 서버 시험만 했다. 안내 음성 올리기·지우기, 채팅 이미지 올리기는 운영에 부르지 않았다.
+- `CHANGELOG.md` 추가(0.1.0~0.13.0).
+
 ## 0.12.2 (2026-12-05) 메모
 
 - `anthropic_chat` / `anthropicChat` 기본 모델을 `claude-haiku-5-5` 로 바꿨다. 전화에서 상대 말이 끝난 뒤 첫 동작까지 Opus 5.5 는 약 11초, Haiku 5.5 는 약 4~6초였다. Opus 를 쓰려면 `model="claude-opus-5-5"`. `effort` 기본 `low`·`max_tokens` 4096 은 그대로(Haiku 5.5 도 `effort` low~max 를 받는다).

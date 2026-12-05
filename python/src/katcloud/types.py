@@ -60,10 +60,28 @@ class SttLine(TypedDict, total=False):
 
 
 class RecordingFile(TypedDict, total=False):
+    """A presigned recording URL. It expires at ``expiresAt``; fetch the call again for a new one."""
+
     url: str
     expiresAt: str
     contentLength: int
     contentType: str
+
+
+class Recording(RecordingFile, total=False):
+    """``url`` is both speakers mixed. ``customer`` / ``agent`` only with ``includeTracks=true``."""
+
+    customer: RecordingFile
+    agent: RecordingFile  # the AI on AI calls
+
+
+class TranscriptLine(TypedDict, total=False):
+    """One line of :func:`katcloud.call_transcript`."""
+
+    source: str  # AI | DIRECT
+    role: Optional[str]  # agent | customer
+    text: Optional[str]
+    timestamp: Optional[float]  # seconds
 
 
 class CallHistory(TypedDict, total=False):
@@ -77,9 +95,11 @@ class CallHistory(TypedDict, total=False):
     summary: str
     sttAI: List[SttLine]
     sttDirect: List[SttLine]
-    recordingAI: RecordingFile
-    recordingDirect: RecordingFile
+    recordingAI: Recording
+    recordingDirect: Recording
     isRecorded: bool
+    callPhase: str
+    connection: str  # STREAM for media stream calls
     channelId: int
     groupId: int
     createdAt: str
@@ -132,6 +152,43 @@ class AiOutboundCall(TypedDict, total=False):
     settlementStatus: str  # PENDING | SETTLED | WAIVED
 
 
+class AiOutboundAnalysis(TypedDict, total=False):
+    """``Client.get_ai_outbound_analysis``."""
+
+    requestId: str
+    status: Optional[str]
+    analysisStatus: Optional[str]  # NOT_APPLICABLE | PENDING | READY | PARTIAL | FAILED
+    callHistoryId: Optional[str]
+    summary: Optional[str]
+    transcript: List[TranscriptLine]
+    call: Optional[CallHistory]
+
+
+# ``data`` of a ``CALL_INCOMING`` webhook (``data.type == "call.incoming"``). Functional form
+# because of the ``from`` key. ``decide`` True: answer within ``timeoutMs`` with where the call
+# goes (see ``katcloud.IncomingCallAnswer``). ``callId`` = callHistoryId, ``projectId`` = groupId,
+# ``diversion`` = the original number when a representative number forwarded the call.
+IncomingCallData = TypedDict(
+    "IncomingCallData",
+    {
+        "type": str,
+        "schemaVersion": int,
+        "occurredAt": str,
+        "callId": str,
+        "projectId": int,
+        "number": str,
+        "from": str,
+        "to": str,
+        "diversion": str,
+        "mode": str,
+        "fallbackMode": Optional[str],
+        "decide": bool,
+        "timeoutMs": Optional[int],
+    },
+    total=False,
+)
+
+
 class Webhook(TypedDict, total=False):
     id: int
     eventType: str
@@ -158,6 +215,7 @@ WebhookEventType = Literal[
     "CALL_COMPLETED",
     "INTAKE",
     "AI_OUTBOUND",
+    "CALL_INCOMING",
 ]
 
 
