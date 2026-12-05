@@ -37,6 +37,10 @@ except ImportError:
 KAT_SIP_HOST = "pbx.zerocall.kr"  # KAT Cloud 문서: 내 SIP 서버가 KAT Cloud 로 걸 때 TLS 5061
 PEER_TRANSPORT = os.environ.get("KAT_PEER_TRANSPORT", "TCP")  # KAT -> LiveKit 수신: TLS·TCP·UDP
 PEER_PORT = int(os.environ.get("KAT_PEER_PORT", "5060"))
+# KAT 트렁크는 허용 IP 가 하나 이상 있어야 만들어집니다. LiveKit Cloud 의 SIP 고정 IP 대역
+# (https://docs.livekit.io/deploy/admin/regions/endpoints.md 「Static IPs」). 직접 운영하는 LiveKit 이면
+# KAT_ALLOWED_CIDRS 에 쉼표로 적습니다
+ALLOWED_CIDRS = os.environ.get("KAT_ALLOWED_CIDRS", "143.223.88.0/21,161.115.160.0/19,153.57.128.0/18").split(",")
 
 
 def e164(number: str) -> str:
@@ -93,7 +97,7 @@ async def inbound(group_id: int, number: str) -> None:
         kat.update_sip_trunk(group_id, existing["id"], peer)
         print("KAT SIP 트렁크 고침:", existing["id"])
     else:
-        created = kat.create_sip_trunk(group_id, {"name": "LiveKit", "allowedCidrs": [], **peer})
+        created = kat.create_sip_trunk(group_id, {"name": "LiveKit", "allowedCidrs": ALLOWED_CIDRS, **peer})
         print("KAT SIP 트렁크 만듦:", created["id"], "(발신 계정이 필요하면 outbound --reissue)")
     try:
         kat.set_number_routing(group_id, number, {"mode": "SIP"})
@@ -112,7 +116,7 @@ async def outbound(group_id: int, number: str, reissue: bool) -> None:
     if existing:
         cred = kat.reissue_sip_trunk_credential(group_id, existing["id"])
     else:
-        cred = kat.create_sip_trunk(group_id, {"name": "LiveKit", "allowedCidrs": []})
+        cred = kat.create_sip_trunk(group_id, {"name": "LiveKit", "allowedCidrs": ALLOWED_CIDRS})
     lk = api.LiveKitAPI()
     try:
         trunk = await lk.sip.create_outbound_trunk(

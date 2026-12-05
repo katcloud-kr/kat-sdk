@@ -2,6 +2,11 @@
 
 Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 번호로 함께 나갑니다. 최신 버전이 위에 있습니다.
 
+## 다음 버전
+
+- LiveKit 예제: KAT 트렁크를 만들 때 허용 IP 를 넣지 않아 실패하던 문제를 고쳤습니다. LiveKit Cloud SIP 고정 IP 대역을 기본으로 넣고 `KAT_ALLOWED_CIDRS` 로 바꿀 수 있습니다. 실제 LiveKit Cloud 프로젝트로 받는 전화·거는 전화를 시험했습니다.
+- Typecast 음성 합성을 실제 키로 시험했습니다(Python·Node, PCMU·PCMA).
+
 ## 0.14.0 (2026-12-05)
 
 - 음성 합성 부품 `typecast_tts` / `typecastTts`: Typecast(한국어 목소리) 스트리밍 음성을 받는 대로 통화 코덱(G.711 8 kHz)으로 바꿔 보냅니다. 감정(`prompt`)·높낮이·빠르기(`output`) 지정.
