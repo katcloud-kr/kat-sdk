@@ -84,6 +84,78 @@ asyncio.run(main())
 
 통화 이벤트 조회(`list_call_events`)에는 AI 발신 요청 ID 가 아니라 통화 기록 ID(`callHistoryId`)를 넣습니다.
 
+## 통화 내용·녹음 받기
+
+```python
+lines = kat.get_call_transcript(call_id, group_id)     # [{"source": "AI", "role": "agent", "text": ..., "timestamp": 1.2}, ...]
+summary = kat.get_call_summary(call_id, group_id)      # 요약 글, 없으면 None
+
+kat.download_recording(call_id, group_id, path="call.wav")                      # 두 사람 목소리가 섞인 녹음
+kat.download_recording(call_id, group_id, track="customer", path="customer.wav") # 손님 목소리만
+kat.download_recording(call_id, group_id, track="agent", path="agent.wav")       # 상담원(AI 통화는 AI) 목소리만
+```
+
+- 대화 내용은 AI 가 받은 부분(`sttAI`)이 먼저, 사람이 이어받은 부분(`sttDirect`)이 뒤에 옵니다. 이미 받아 둔 통화 기록이 있으면 `katcloud.call_transcript(call)` 로 같은 목록을 만듭니다.
+- 녹음하지 않은 통화는 빈 목록·`None` 입니다. 받아쓰기와 요약은 통화가 끝나고 조금 뒤에 저장됩니다.
+- 녹음 주소는 시간이 지나면 만료됩니다. `download_recording` 은 받을 때마다 통화 기록을 새로 읽고, 그사이 만료되면(403) 한 번 더 읽어 받습니다. 파일이 없으면 `KatError`(code `NO_RECORDING`).
+- `source="ai"`·`"direct"` 로 AI 부분·사람 부분을 고릅니다(기본 `"auto"` 는 AI 부분이 있으면 그것).
+- 화자별 녹음 주소만 필요하면 `get_call_history(..., include_tracks=True)`·`list_call_history(..., include_tracks=True)` 를 씁니다. `recordingAI.customer`·`recordingAI.agent` 에 `url`·`expiresAt`·`contentLength`·`contentType` 이 붙습니다.
+
+AI 발신 한 건의 결과는 `get_ai_outbound_analysis` 로 한 번에 봅니다.
+
+```python
+result = kat.get_ai_outbound_analysis(group_id, request_id)
+result["analysisStatus"]   # PENDING(아직) · READY · PARTIAL · FAILED · NOT_APPLICABLE(녹음 안 함)
+result["summary"], result["transcript"]
+```
+
+## 목록 전부 돌기
+
+페이지를 넘기는 일을 SDK 가 합니다. 필요한 만큼만 요청합니다.
+
+```python
+for call in kat.iter_call_history(group_id):                      # 최신 순
+    ...
+for call in kat.iter_call_history(group_id, updated_after=last):  # last 이후 바뀐 통화, 오래된 변경부터
+    last = call["updatedAt"]                                      # 다음 번에 이어서 읽을 위치
+for c in kat.iter_ai_outbound_calls(group_id, status="QUEUED"):   # 대기 중인 AI 발신
+    ...
+for m in kat.iter_kakao_messages(group_id=group_id, result_status="FAILED"):
+    ...
+```
+
+`AsyncClient` 에서는 `async for call in kat.iter_call_history(group_id):` 로 씁니다. `updated_after` 로 읽을 때 같은 초에 바뀐 통화가 페이지 경계에 걸려도 빠지지 않습니다(이미 준 통화는 다시 주지 않습니다).
+
+## 통화 안내 음성 파일
+
+```python
+kat.upload_call_announcement_audio(group_id, "hello.wav", direction="INBOUND")   # 올리면 바로 그 방향에 씀
+kat.download_call_announcement_audio(group_id, direction="INBOUND", path="now.wav")
+kat.delete_call_announcement_audio(group_id, direction="INBOUND")               # 기본 문구로 돌아감
+```
+
+WAV(16비트 PCM·μ-law) 또는 MP3, 5MB·20초 이내. `direction` 을 빼면 받는 전화·거는 전화 둘 다입니다. 전화에 반영되기까지 최대 5분 걸립니다. 채팅 이미지는 `upload_chat_media([...])`(이미지 1~3개, 개당 10MB)로 올리고 돌려받은 `urls` 를 채팅 메시지의 `imageList` 에 넣습니다.
+
+## 걸려 온 전화를 웹훅으로 정하기
+
+번호의 받는 방식이 「웹훅이 결정」이면 전화가 올 때 `CALL_INCOMING` 웹훅(`data.decide` 가 true)이 옵니다. **5초 안에** 받을 곳을 JSON 으로 답해야 합니다. 늦거나 틀린 답이면 번호의 대체 방식으로 받고, 웹훅은 다시 오지 않습니다. 그동안 손님에게는 연결음이 들립니다.
+
+```python
+from katcloud import IncomingCallAnswer, construct_event
+
+event = construct_event(raw_body, headers, secret)
+data = event["data"]
+if event["eventType"] == "CALL_INCOMING" and data["decide"]:
+    if data["from"].startswith("010"):
+        answer = IncomingCallAnswer.ai_agent(12)                    # AI 상담원
+    else:
+        answer = IncomingCallAnswer.forward(["01012345678", ("0212345678", 20)])
+    # 그 밖에: .sip(), .stream("wss://...", codec="PCMU"), .human(), .reject(busy=True)
+    return json_response(answer)   # HTTP 200
+```
+
+웹훅 처리 안에서 오래 걸리는 일(DB 여러 번, 외부 API)을 하지 말고, 미리 정해 둔 규칙으로 바로 답하세요. 빌더는 서버가 거절할 값(5초~60초 밖의 `timeoutSec`, 번호 6개 이상, `wss://` 가 아닌 주소, 4KB 넘는 `metadata`)을 미리 `ValueError` 로 막습니다.
+
 ## 음성 에이전트 만들기
 
 KAT Cloud 미디어 스트림은 통화 음성을 WebSocket 으로 내 서버에 이어 줍니다. `katcloud.voice` 는 그 서버 쪽을 대신 처리합니다. 추가 설치 없이 표준 라이브러리만 씁니다.
@@ -106,6 +178,7 @@ MediaStreamServer(handle, port=8080, secret="whsec_...").run()
 - 보내는 것: `call.send_audio(bytes)`, `call.send_pcm16(pcm, sample_rate)`, `call.mark(name)`, `call.clear()`(끼어들기), `call.send_dtmf("1#")`, `call.transfer("01012345678", on_fail="resume")`, `call.bridge_transfer()`·`call.cancel_transfer()`(안내 후 넘기기, 아래), `call.hangup()`
 - 음성 변환: `ulaw_to_pcm16`, `pcm16_to_ulaw`, `alaw_to_pcm16`, `pcm16_to_alaw`, `resample_pcm16`
 - `handle` 이 끝나면 전화를 끊습니다. `secret` 을 넣으면 KAT Cloud 서명이 없는 접속은 거절합니다.
+- 통화마다 접속이 따로 오고, 서버는 통화마다 `handle` 을 따로 실행합니다. 동시에 여러 통화가 와도 서로 기다리지 않습니다(다만 `handle` 안에서 오래 막히는 일반 함수를 부르면 같은 이벤트 루프의 다른 통화도 멈춥니다). 통화별 상태는 `handle` 안의 지역 변수에 두세요(전역 변수에 두면 통화끼리 섞입니다).
 
 KAT Cloud 는 공인 `wss://` 주소로만 접속합니다. 이 서버 앞에 TLS 를 처리하는 프록시(nginx, 로드밸런서, 터널)를 두거나 `ssl=` 에 인증서를 넣습니다. 그 주소를 발신(`create_media_stream_call` 의 `streamUrl`)이나 번호의 수신 설정에 넣으면 됩니다.
 
@@ -225,8 +298,8 @@ MediaStreamServer(handler, port=8765).run()
 - `dtmf=True` 와 상대가 누른 키는 위 "키패드 번호 누르기" 와 같습니다.
 - `openai_chat(base_url=...)`: Groq, DeepSeek, Together, Fireworks, Mistral, xAI, Ollama 처럼 `/chat/completions` 가 호환되는 곳.
 - Gemini 글 모델: `openai_chat(api_key=GEMINI_KEY, base_url="https://generativelanguage.googleapis.com/v1beta/openai", model="gemini-flash-lite-latest")`. 도구 호출에 붙는 Gemini 서명은 SDK 가 그대로 돌려줍니다.
-- 음성 합성: `openai_tts`, `elevenlabs_tts`, `deepgram_tts`(Deepgram Aura, `model` 로 목소리·언어), `google_tts`(Google Cloud, 기본 `ko-KR`, `voice="ko-KR-Chirp3-HD-..."`). `google_tts` 는 `api_key` 또는 `access_token`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다.
-- `anthropic_chat()`: Claude. 이 부품만 Anthropic 공식 패키지가 필요합니다: `pip install "katcloud[anthropic]"`. 키는 `api_key` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-opus-5-5`, `effort`(기본 `"low"`)로 답하기 전에 생각하는 정도를 정합니다.
+- 음성 합성: `openai_tts`, `elevenlabs_tts`, `deepgram_tts`(Deepgram Aura, `model` 로 목소리·언어), `google_tts`(Google Cloud, 기본 `ko-KR`, `voice="ko-KR-Chirp3-HD-..."`). `google_tts` 는 `api_key` 또는 `access_token`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다. 함수가 돌려준 토큰은 5분 동안 다시 쓰고, 그 뒤나 401 을 받으면 새로 받아 한 번 더 시도합니다. 일반 함수는 별도 스레드에서 불러 통화를 멈추지 않습니다.
+- `anthropic_chat()`: Claude. 이 부품만 Anthropic 공식 패키지가 필요합니다: `pip install "katcloud[anthropic]"`. 키는 `api_key` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-haiku-5-5`, `effort`(기본 `"low"`)로 답하기 전에 생각하는 정도를 정합니다. 전화에서 상대 말이 끝난 뒤 첫 동작까지 Opus 5.5 는 약 11초, Haiku 5.5 는 약 4~6초여서 Haiku 가 기본입니다. Opus 를 쓰려면 `model="claude-opus-5-5"` 를 넘깁니다.
 
 각 처리기는 그 회사 문서(2026-12 기준)의 메시지 형식에 맞춰 만들었습니다. 모델 이름과 세부 설정은 인자(`model`, `session`, `setup`, `init`, `settings`)로 바꾸고, `on_event(call, event)` 로 모델이 보내는 이벤트(대화 내용, 도구 호출)를 받습니다. 여기에 없는 모델은 `handle` 안에서 `call` 의 음성을 직접 이어 붙이면 됩니다.
 

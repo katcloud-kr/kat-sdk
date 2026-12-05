@@ -63,6 +63,8 @@ kat login                                   # API 키를 ~/.katcloud/config.json
 kat numbers list
 kat sms send --from 07012345678 --to 01098765432 --text "안녕하세요"
 kat calls list --group 1 --limit 5
+kat calls transcript <통화ID> --group 1
+kat calls recording <통화ID> --group 1 -o call.wav --track customer
 kat call ai --group 1 --data-file outbound-request.json
 kat webhook verify --secret whsec_… --timestamp 1793512800 --signature v1=… --body-file body.json
 ```
@@ -91,13 +93,17 @@ const event = constructWebhookEvent(rawBody, req.headers, secret);
 | 인증 | `GET /auth-check` |
 | 그룹·번호 | `GET/POST /group`, `DELETE /group/{id}`, `GET /phone-number-pool/available`, `GET /group/{id}/channel` |
 | 문자 | `POST /message/send`, `GET /message/send-result/{chatId}`, `POST /message/media/upload` |
-| 통화 기록 | `GET /call-history`, `GET /call-history/{id}` |
+| 통화 기록 | `GET /call-history`, `GET /call-history/{id}` (`includeTracks` 화자별 녹음), 대화 내용·요약·녹음 내려받기 도우미, 전체 목록 반복 |
 | AI 상담원 | `GET /group/{id}/agent`, `GET /group/{id}/agent/{agentId}` |
-| AI 발신 | `POST/GET /group/{id}/ai-outbound/calls`, `GET …/calls/{requestId}`, `POST …/{requestId}/termination` |
-| 웹훅 | `GET/POST /webhook`, `PATCH/DELETE /webhook/{id}`, `POST /webhook/{id}/test`, `GET /webhook/secret`, `POST /webhook/secret/rotate` |
+| AI 발신 | `POST/GET /group/{id}/ai-outbound/calls`, `GET …/calls/{requestId}`, `POST …/{requestId}/termination`, 결과(요약·대화 내용) 도우미 |
+| 통화 안내 음성 | `PUT/GET/DELETE /group/{id}/call-announcement/audio` |
+| 채팅 이미지 | `POST /chat/media/upload` |
+| 웹훅 | `GET/POST /webhook`, `PATCH/DELETE /webhook/{id}`, `POST /webhook/{id}/test`, `GET /webhook/secret`, `POST /webhook/secret/rotate`, `CALL_INCOMING` 응답 만들기(`IncomingCallAnswer`) |
 
 나머지(채팅방·채팅, 상담원 매뉴얼·도구 등)는 `client.request(method, path, ...)` 로 직접 부를 수 있습니다.
 AI 발신 접수 본문은 [API 문서](https://katcloud.kr/docs/api)의 필드 그대로 dict/객체로 넘깁니다.
+
+변경 내역은 [CHANGELOG.md](CHANGELOG.md) 에 있습니다.
 
 ## 테스트
 

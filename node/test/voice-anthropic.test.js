@@ -53,7 +53,7 @@ test('text, tool calls and the history Claude gets back', async () => {
     ['tool_calls', [{ id: 'tu_1', name: 'check_order', arguments: '{"id":"A1"}' }]],
   ]);
   const sent = client.seen[0].body;
-  assert.equal(sent.model, 'claude-opus-5-5');
+  assert.equal(sent.model, 'claude-haiku-5-5');
   assert.equal(sent.system, '가게 상담원입니다.');
   assert.deepEqual(sent.output_config, { effort: 'low' });
   assert.deepEqual(sent.tools, [{ name: 'check_order', description: 'Look up an order.', input_schema: TOOLS[0].parameters }]);

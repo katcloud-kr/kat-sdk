@@ -37,7 +37,10 @@ class AsyncTests(unittest.TestCase):
         sync_names = {n for n, f in inspect.getmembers(Client, inspect.isfunction) if not n.startswith("_")}
         self.assertGreater(len(sync_names), 90)
         for name in sync_names:
-            self.assertTrue(inspect.iscoroutinefunction(getattr(AsyncClient, name)), name)
+            if inspect.isgeneratorfunction(getattr(Client, name)):
+                self.assertTrue(inspect.isasyncgenfunction(getattr(AsyncClient, name)), name)
+            else:
+                self.assertTrue(inspect.iscoroutinefunction(getattr(AsyncClient, name)), name)
 
     def test_call_and_unwrap(self):
         async def go():

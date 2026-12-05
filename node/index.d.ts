@@ -62,7 +62,23 @@ export interface MessageSendResult {
 }
 
 export interface SttLine { role?: string; text?: string; timestamp?: number }
+/** A presigned recording URL. It expires at `expiresAt`; fetch the call again for a new one. */
 export interface RecordingFile { url?: string; expiresAt?: string; contentLength?: number; contentType?: string }
+/** `url` is both speakers mixed. `customer` / `agent` only with `includeTracks: true`. */
+export interface Recording extends RecordingFile {
+  customer?: RecordingFile;
+  /** The AI on AI calls. */
+  agent?: RecordingFile;
+}
+
+/** One line of `callTranscript`. */
+export interface TranscriptLine {
+  source: 'AI' | 'DIRECT';
+  role: 'agent' | 'customer' | string | null;
+  text: string | null;
+  /** Seconds, as sent by the server. */
+  timestamp: number | null;
+}
 
 export interface CallHistory {
   callHistoryId?: string;
@@ -75,9 +91,12 @@ export interface CallHistory {
   summary?: string;
   sttAI?: SttLine[];
   sttDirect?: SttLine[];
-  recordingAI?: RecordingFile;
-  recordingDirect?: RecordingFile;
+  recordingAI?: Recording;
+  recordingDirect?: Recording;
   isRecorded?: boolean;
+  callPhase?: string;
+  /** 'STREAM' for media stream calls. */
+  connection?: 'STREAM' | string;
   channelId?: number;
   groupId?: number;
   createdAt?: string;
@@ -97,7 +116,63 @@ export interface ListCallHistoryParams {
   offset?: number;
   /** Max 100. */
   limit?: number;
+  /** Add per-speaker recordings (`recordingAI.customer` / `.agent`). */
+  includeTracks?: boolean;
 }
+
+export interface IterateCallHistoryParams extends Omit<ListCallHistoryParams, 'offset' | 'limit'> {
+  /** Records per request, 1-100 (default 100). */
+  pageSize?: number;
+}
+
+export interface AiOutboundCallPage {
+  items?: AiOutboundCall[];
+  nextCursor?: string | null;
+  /** Calls waiting for a line in the whole project. */
+  queuedCount?: number;
+}
+
+export interface AiOutboundAnalysis {
+  requestId: string;
+  status: string | null;
+  analysisStatus: 'NOT_APPLICABLE' | 'PENDING' | 'READY' | 'PARTIAL' | 'FAILED' | string | null;
+  callHistoryId: string | null;
+  summary: string | null;
+  transcript: TranscriptLine[];
+  call: CallHistory | null;
+}
+
+/** A file to upload: Blob/File, bytes, a file path, or `{ name, data, type? }`. */
+export type FileInput = Blob | Uint8Array | ArrayBuffer | string | { name?: string; data: Uint8Array | ArrayBuffer; type?: string };
+
+/** `data` of a `CALL_INCOMING` webhook (`data.type === 'call.incoming'`). */
+export interface IncomingCallData {
+  type: 'call.incoming';
+  schemaVersion: number;
+  occurredAt: string;
+  /** = callHistoryId */
+  callId: string;
+  /** = groupId */
+  projectId: number;
+  number: string;
+  from: string;
+  to: string;
+  /** The original number when a representative number forwarded the call to 070. */
+  diversion?: string;
+  mode: string;
+  fallbackMode: string | null;
+  /** true: answer within `timeoutMs` with where the call goes (`IncomingCallAnswer`). false: notice only. */
+  decide: boolean;
+  timeoutMs: number | null;
+}
+
+export type IncomingCallAnswerBody =
+  | { action: 'ai_agent'; agentId: number }
+  | { action: 'sip'; trunkId?: number }
+  | { action: 'stream'; streamUrl: string; codec?: 'PCMU' | 'PCMA'; statusCallbackUrl?: string; metadata?: Record<string, any> }
+  | { action: 'forward'; targets: Array<{ number: string; timeoutSec?: number }>; statusCallbackUrl?: string; metadata?: Record<string, any> }
+  | { action: 'human' }
+  | { action: 'reject'; reason?: 'busy' };
 
 export interface Agent {
   id?: number;
@@ -142,7 +217,8 @@ export type WebhookEventType =
   | 'CALL_RECEIVED'
   | 'CALL_COMPLETED'
   | 'INTAKE'
-  | 'AI_OUTBOUND';
+  | 'AI_OUTBOUND'
+  | 'CALL_INCOMING';
 
 export interface Webhook { id?: number; eventType?: WebhookEventType | string; url?: string; createdAt?: string; updatedAt?: string }
 export interface WebhookTestResult { success?: boolean; statusCode?: number; responseTime?: number; error?: string | null }
@@ -186,7 +262,21 @@ export declare class KatClient {
   uploadMedia(files: Array<Blob | { name: string; data: Uint8Array | ArrayBuffer; type?: string }>): Promise<{ urls: string[] }>;
 
   listCallHistory(params: ListCallHistoryParams): Promise<CallHistoryPage>;
-  getCallHistory(callHistoryId: string, groupId: number): Promise<CallHistory>;
+  getCallHistory(callHistoryId: string, groupId: number, opts?: { includeTracks?: boolean }): Promise<CallHistory>;
+  /** Every record, page by page. Without `updatedAfter` newest first; with it, oldest change first. */
+  iterateCallHistory(params: IterateCallHistoryParams): AsyncGenerator<CallHistory, void, unknown>;
+  /** AI part first, then the human part. Empty when not recorded or not ready yet. */
+  getCallTranscript(callHistoryId: string, groupId: number): Promise<TranscriptLine[]>;
+  getCallSummary(callHistoryId: string, groupId: number): Promise<string | null>;
+  /**
+   * Download a recording (WAV). Buffer, or writes `path` and resolves to it. Re-fetches the call once if
+   * the presigned URL has expired. Rejects with KatError code NO_RECORDING when there is no such file.
+   */
+  downloadRecording(
+    callHistoryId: string,
+    groupId: number,
+    opts?: { source?: 'auto' | 'ai' | 'direct'; track?: 'mixed' | 'customer' | 'agent'; path?: string },
+  ): Promise<Buffer | string>;
 
   listAgents(groupId: number, filter?: { direction?: 'INBOUND' | 'OUTBOUND'; status?: 'ACTIVE' | 'DISABLED' }): Promise<Agent[]>;
   getAgent(groupId: number, agentId: number): Promise<Agent>;
@@ -194,7 +284,10 @@ export declare class KatClient {
   /** TODO: body fields undocumented; passed through. Places a real, billable call. */
   createAiOutboundCall(groupId: number, body: Record<string, any>, opts?: { idempotencyKey?: string }): Promise<AiOutboundCall | any>;
   getAiOutboundCall(groupId: number, requestId: string): Promise<AiOutboundCall>;
-  listAiOutboundCalls(groupId: number, page?: { cursor?: string; limit?: number }): Promise<any>;
+  listAiOutboundCalls(groupId: number, page?: { cursor?: string; limit?: number; status?: string }): Promise<AiOutboundCallPage>;
+  iterateAiOutboundCalls(groupId: number, opts?: { status?: string; pageSize?: number }): AsyncGenerator<AiOutboundCall, void, unknown>;
+  /** Status plus summary and transcript from the call history (`analysisStatus` PENDING = not ready yet). */
+  getAiOutboundAnalysis(groupId: number, requestId: string): Promise<AiOutboundAnalysis>;
   terminateAiOutboundCall(groupId: number, requestId: string, body?: Record<string, any>): Promise<any>;
 
   listWebhooks(): Promise<Webhook[]>;
@@ -219,7 +312,12 @@ export declare class KatClient {
   setBudget(groupId: number, body: Record<string, any>): Promise<any>;
   getCallAnnouncement(groupId: number): Promise<any>;
   setCallAnnouncement(groupId: number, body: Record<string, any>): Promise<any>;
-  deleteCallAnnouncementAudio(groupId: number): Promise<void>;
+  /** Returns the announcement settings. `direction` omitted = both. */
+  deleteCallAnnouncementAudio(groupId: number, opts?: { direction?: 'INBOUND' | 'OUTBOUND' | 'BOTH' }): Promise<any>;
+  /** WAV (16-bit PCM or μ-law) or MP3, ≤ 5 MB and 20 s. `direction` omitted = both. Returns the settings. */
+  uploadCallAnnouncementAudio(groupId: number, file: FileInput, opts?: { direction?: 'INBOUND' | 'OUTBOUND' | 'BOTH'; filename?: string }): Promise<any>;
+  /** The audio that plays now, 8 kHz 16-bit PCM WAV. Buffer, or writes `path` and resolves to it. */
+  downloadCallAnnouncementAudio(groupId: number, opts?: { direction?: 'INBOUND' | 'OUTBOUND'; path?: string }): Promise<Buffer | string>;
   getNumberQuote(groupId: number, query?: Record<string, any>): Promise<any>;
   addNumber(groupId: number, body?: Record<string, any>, opts?: { idempotencyKey?: string }): Promise<any>;
   releaseNumber(groupId: number, number: string): Promise<void>;
@@ -272,9 +370,12 @@ export declare class KatClient {
   listKakaoTemplates(query?: Record<string, any>): Promise<any>;
   sendKakaoMessage(body: Record<string, any>): Promise<any>;
   getKakaoMessageResult(chatId: string, query?: Record<string, any>): Promise<any>;
-  listKakaoMessages(query?: Record<string, any>): Promise<any>;
+  listKakaoMessages(query?: Record<string, any>): Promise<{ total?: number; items?: any[] } | any>;
+  iterateKakaoMessages(query?: { groupId?: number; resultStatus?: 'PENDING' | 'SUCCESS' | 'FAILED'; from?: string; to?: string; pageSize?: number }): AsyncGenerator<any, void, unknown>;
   listChats(query?: Record<string, any>): Promise<any>;
   sendChat(body: Record<string, any>): Promise<any>;
+  /** 1 to 3 images, 10 MB each. `urls` go in the chat message's `imageList`. */
+  uploadChatMedia(files: FileInput[]): Promise<{ urls: string[] }>;
   listChatRooms(groupId: number, query?: Record<string, any>): Promise<any>;
   getChatRoom(chatRoomId: number | string, query?: Record<string, any>): Promise<any>;
   createChatRoom(body: Record<string, any>): Promise<any>;
@@ -304,5 +405,30 @@ export declare function constructWebhookEvent<T = Record<string, any>>(
   secret: string | string[],
   opts?: { toleranceSeconds?: number; now?: number },
 ): WebhookEvent<T>;
+
+/** Flatten `sttAI` + `sttDirect` of a call history record into one list. */
+export declare function callTranscript(call: CallHistory | Record<string, any>): TranscriptLine[];
+
+/** How long KAT Cloud waits for a `CALL_INCOMING` answer when `decide` is true (5000 ms). */
+export declare const INCOMING_CALL_TIMEOUT_MS: number;
+
+/**
+ * Bodies to answer a `CALL_INCOMING` webhook with `decide: true`: reply 2xx JSON within 5 seconds, or the
+ * call goes to the number's fallback mode. Builders throw on input the server would refuse.
+ */
+export declare const IncomingCallAnswer: {
+  aiAgent(agentId: number): { action: 'ai_agent'; agentId: number };
+  sip(trunkId?: number): { action: 'sip'; trunkId?: number };
+  stream(
+    streamUrl: string,
+    opts?: { codec?: 'PCMU' | 'PCMA'; statusCallbackUrl?: string; metadata?: Record<string, any> },
+  ): Extract<IncomingCallAnswerBody, { action: 'stream' }>;
+  forward(
+    targets: Array<string | [string, number] | { number: string; timeoutSec?: number }>,
+    opts?: { statusCallbackUrl?: string; metadata?: Record<string, any> },
+  ): Extract<IncomingCallAnswerBody, { action: 'forward' }>;
+  human(): { action: 'human' };
+  reject(opts?: { busy?: boolean }): { action: 'reject'; reason?: 'busy' };
+};
 
 export default KatClient;

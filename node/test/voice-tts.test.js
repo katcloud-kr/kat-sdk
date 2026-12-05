@@ -70,6 +70,47 @@ test('deepgramTts and googleTts', async () => {
   });
 });
 
+test('googleTts reuses a token from the function and fetches a new one after 401 or five minutes', async (t) => {
+  const valid = new Set(['tok1', 'tok2', 'tok3']);
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      seen.push(req.headers.authorization);
+      if (!valid.has(req.headers.authorization.slice(7))) {
+        res.statusCode = 401;
+        res.end('expired');
+      } else res.end(JSON.stringify({ audioContent: Buffer.alloc(80, 0x66).toString('base64') }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}/synth`;
+  let n = 0;
+  const now = t.mock.method(Date, 'now', () => 1_000_000);
+  try {
+    const google = googleTts({ accessToken: () => `tok${++n}`, url });
+    assert.equal((await collect(google, '하나')).length, 80);
+    assert.equal((await collect(google, '둘')).length, 80);
+    assert.equal(n, 1); // the same token for both sentences
+    valid.delete('tok1'); // it expires on the server
+    assert.equal((await collect(google, '셋')).length, 80);
+    assert.equal(n, 2);
+    now.mock.mockImplementation(() => 1_000_000 + 5 * 60 * 1000 + 1);
+    await collect(google, '넷');
+    assert.equal(n, 3);
+    valid.clear(); // a fresh token that is refused too is not retried again
+    await assert.rejects(collect(google, '다섯'), (err) => err instanceof VoiceServiceError && err.status === 401);
+    assert.equal(n, 4);
+    await assert.rejects(collect(googleTts({ accessToken: 'plain', url }), '여섯'), VoiceServiceError);
+  } finally {
+    server.close();
+  }
+  assert.deepEqual(seen, [
+    'Bearer tok1', 'Bearer tok1', 'Bearer tok1', 'Bearer tok2', 'Bearer tok3',
+    'Bearer tok3', 'Bearer tok4', 'Bearer plain',
+  ]);
+});
+
 test('_stripWav', () => {
   assert.deepEqual(_stripWav(Buffer.from([0x11, 0x22])), Buffer.from([0x11, 0x22]));
   assert.deepEqual(_stripWav(wav(Buffer.from([1, 2, 3]))), Buffer.from([1, 2, 3]));

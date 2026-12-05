@@ -399,6 +399,7 @@ def elevenlabs_tts(
 
 DEEPGRAM_SPEAK_URL = "https://api.deepgram.com/v1/speak"
 GOOGLE_TTS_URL = "https://texttospeech.googleapis.com/v1/text:synthesize"
+GOOGLE_TOKEN_REUSE_SECONDS = 300  # a token from access_token() is reused this long
 
 
 def _strip_wav(data: bytes) -> bytes:
@@ -463,10 +464,29 @@ def google_tts(
     (``x-goog-user-project``), which user credentials need. ``voice`` is a voice name such as ``"ko-KR-Chirp3-HD-Aoede"`` (the language's
     default voice when left out). ``options`` is merged into the request
     (``{"audioConfig": {"speakingRate": 1.1}}``). Each sentence comes back whole.
+    A token from the function is reused for five minutes, then fetched again;
+    after a 401 it is fetched again at once and the sentence retried once. A
+    plain function runs in a worker thread so the call never waits on it.
     """
 
     if not api_key and access_token is None:
         raise ValueError("google_tts needs api_key or access_token")
+    cached: Dict[str, Any] = {"token": None, "at": 0.0}
+
+    async def token_for(fresh: bool) -> str:
+        if not callable(access_token):
+            return str(access_token)
+        now = time.monotonic()
+        if not fresh and cached["token"] is not None and now - cached["at"] < GOOGLE_TOKEN_REUSE_SECONDS:
+            return cached["token"]
+        if asyncio.iscoroutinefunction(access_token):
+            token = await access_token()
+        else:  # a plain function may block (gcloud takes seconds), so keep it off the event loop
+            token = await asyncio.get_running_loop().run_in_executor(None, access_token)
+        if asyncio.iscoroutine(token):
+            token = await token
+        cached["token"], cached["at"] = str(token), time.monotonic()
+        return cached["token"]
 
     async def stream(text: str, call: Any) -> AsyncIterator[bytes]:
         body: Dict[str, Any] = {
@@ -478,18 +498,24 @@ def google_tts(
             body["voice"]["name"] = voice
         _merge(body, options or {})
         headers = {"Content-Type": "application/json"}
-        if access_token is not None:
-            token = access_token() if callable(access_token) else access_token
-            if asyncio.iscoroutine(token):
-                token = await token
-            headers["Authorization"] = "Bearer " + str(token)
-        else:
+        if access_token is None:
             headers["X-Goog-Api-Key"] = str(api_key)
         if project:
             headers["x-goog-user-project"] = project
+        payload = json.dumps(body).encode("utf-8")
         raw = b""
-        async for data in http_stream("POST", url, headers, json.dumps(body).encode("utf-8"), ssl=ssl):
-            raw += data
+        fresh = False
+        while True:
+            if access_token is not None:
+                headers["Authorization"] = "Bearer " + await token_for(fresh)
+            try:
+                async for data in http_stream("POST", url, headers, payload, ssl=ssl):
+                    raw += data
+                break
+            except VoiceServiceError as error:  # an expired token: fetch a new one and try once more
+                if error.status != 401 or fresh or not callable(access_token):
+                    raise
+                fresh, raw = True, b""
         try:
             content = json.loads(raw.decode("utf-8")).get("audioContent") or ""
         except ValueError:

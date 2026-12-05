@@ -15,7 +15,7 @@ jobs:
       - run: cd python && python -m unittest discover -s tests
       - uses: actions/setup-node@v4
         with: { node-version: "20" }
-      - run: cd node && node --test test/sdk.test.js test/routes.test.js test/voice.test.js test/voice-tools.test.js test/voice-pipeline.test.js test/voice-mcp.test.js test/voice-anthropic.test.js test/voice-trace.test.js test/voice-tts.test.js test/voice-dtmf.test.js test/voice-fakephone.test.js test/voice-warm.test.js
+      - run: cd node && node --test test/sdk.test.js test/routes.test.js test/voice.test.js test/voice-tools.test.js test/voice-pipeline.test.js test/voice-mcp.test.js test/voice-anthropic.test.js test/voice-trace.test.js test/voice-tts.test.js test/voice-dtmf.test.js test/voice-fakephone.test.js test/rest.test.js test/voice-warm.test.js
   # npm 조직(katcloud)과 NPM_TOKEN 이 준비되면 저장소 변수 PUBLISH_NPM=true 로 켠다. 그 전에는 PyPI 만 올린다.
   npm:
     needs: test

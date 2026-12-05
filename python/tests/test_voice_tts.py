@@ -95,6 +95,72 @@ class TtsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             google_tts()
 
+    def test_google_token_reuse(self):
+        valid = {"tok1", "tok2", "tok3"}
+        seen = []
+
+        class TokenHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append(self.headers["Authorization"])
+                if self.headers["Authorization"][7:] in valid:
+                    status, data = 200, json.dumps({"audioContent": base64.b64encode(b"\x66" * 80).decode()}).encode()
+                else:
+                    status, data = 401, b"expired"
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = HTTPServer(("127.0.0.1", 0), TokenHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/synth" % server.server_address[1]
+        made = []
+
+        def token():  # a plain function, like one that shells out to gcloud
+            made.append(threading.get_ident())
+            return "tok%d" % len(made)
+
+        google = google_tts(access_token=token, url=url)
+        counts = []
+
+        async def go():
+            counts.append(len(await collect(google, "하나")))
+            counts.append(len(await collect(google, "둘")))
+            self.assertEqual(len(made), 1)  # the same token for both sentences
+            valid.discard("tok1")  # it expires on the server
+            counts.append(len(await collect(google, "셋")))
+            self.assertEqual(len(made), 2)
+            reuse = _voice_pipeline.GOOGLE_TOKEN_REUSE_SECONDS
+            _voice_pipeline.GOOGLE_TOKEN_REUSE_SECONDS = 0  # five minutes have passed
+            try:
+                await collect(google, "넷")
+            finally:
+                _voice_pipeline.GOOGLE_TOKEN_REUSE_SECONDS = reuse
+            self.assertEqual(len(made), 3)
+            valid.clear()  # a fresh token that is refused too is not retried again
+            with self.assertRaises(VoiceServiceError) as caught:
+                await collect(google, "다섯")
+            self.assertEqual(caught.exception.status, 401)
+            self.assertEqual(len(made), 4)
+            with self.assertRaises(VoiceServiceError):
+                await collect(google_tts(access_token="plain", url=url), "여섯")
+
+        try:
+            asyncio.run(go())
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(counts, [80, 80, 80])
+        self.assertNotIn(threading.get_ident(), made)  # never on the event loop's thread
+        self.assertEqual(
+            seen,
+            ["Bearer tok1", "Bearer tok1", "Bearer tok1", "Bearer tok2", "Bearer tok3", "Bearer tok3", "Bearer tok4", "Bearer plain"],
+        )
+
     def test_strip_wav(self):
         strip = _voice_pipeline._strip_wav
         self.assertEqual(strip(b"\x11\x22"), b"\x11\x22")

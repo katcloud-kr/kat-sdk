@@ -38,6 +38,7 @@ await server.start();
 - 받는 것: `media`(상대 음성, G.711 8kHz, 20ms 에 160바이트), `dtmf`, `mark`, `transfer.*`, `stop`
 - 보내는 것: `call.sendAudio(buffer)`, `call.sendPcm16(pcm, sampleRate)`, `call.mark(name)`, `call.clear()`(끼어들기), `call.sendDtmf('1#')`, `call.transfer(['01012345678'], { onFail: 'resume' })`, `call.bridgeTransfer()`·`call.cancelTransfer()`(안내 후 넘기기, 아래), `call.hangup()`
 - 음성 변환: `ulawToPcm16`, `pcm16ToUlaw`, `alawToPcm16`, `pcm16ToAlaw`, `resamplePcm16`
+- 통화마다 접속이 따로 오고, 서버는 통화마다 처리기를 따로 실행합니다. 동시에 여러 통화가 와도 서로 기다리지 않습니다. 통화별 상태는 처리기 안의 지역 변수에 두세요(모듈 전역 변수에 두면 통화끼리 섞입니다).
 - 함수가 끝나면 전화를 끊습니다. `secret` 을 넣으면 KAT Cloud 서명이 없는 접속은 거절합니다.
 
 KAT Cloud 는 공인 `wss://` 주소로만 접속합니다. 서버 앞에 TLS 프록시를 두거나 `tls: { key, cert }` 를 넣습니다.
@@ -138,8 +139,8 @@ await new MediaStreamServer(handler, { port: 8765 }).start();
 - `onEvent(call, event)` 로 `transcript`(들은 말), `dtmf`(상대가 누른 키, `digit`), `speech`(한 말), `tool_call`, `error` 를 받습니다.
 - `dtmf: true` 와 상대가 누른 키는 위 "키패드 번호 누르기" 와 같습니다.
 - Gemini 글 모델: `openaiChat({ apiKey: GEMINI_KEY, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-flash-lite-latest' })`. 도구 호출에 붙는 Gemini 서명은 SDK 가 그대로 돌려줍니다.
-- 음성 합성: `openaiTts`, `elevenlabsTts`, `deepgramTts`(Deepgram Aura, `model` 로 목소리·언어), `googleTts`(Google Cloud, 기본 `ko-KR`). `googleTts` 는 `apiKey` 또는 `accessToken`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다.
-- `anthropicChat()`: 글 모델로 Claude 를 씁니다. 이 부품만 Anthropic 공식 패키지가 필요합니다: `npm install @anthropic-ai/sdk`. 키는 `apiKey` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-opus-5-5`, `effort`(기본 `'low'`)로 답하기 전에 생각하는 정도를 정합니다.
+- 음성 합성: `openaiTts`, `elevenlabsTts`, `deepgramTts`(Deepgram Aura, `model` 로 목소리·언어), `googleTts`(Google Cloud, 기본 `ko-KR`). `googleTts` 는 `apiKey` 또는 `accessToken`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다. 함수가 돌려준 토큰은 5분 동안 다시 쓰고, 그 뒤나 401 을 받으면 새로 받아 한 번 더 시도합니다.
+- `anthropicChat()`: 글 모델로 Claude 를 씁니다. 이 부품만 Anthropic 공식 패키지가 필요합니다: `npm install @anthropic-ai/sdk`. 키는 `apiKey` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-haiku-5-5`, `effort`(기본 `'low'`)로 답하기 전에 생각하는 정도를 정합니다. 전화에서 상대 말이 끝난 뒤 첫 동작까지 Opus 5.5 는 약 11초, Haiku 5.5 는 약 4~6초여서 Haiku 가 기본입니다. Opus 를 쓰려면 `model: 'claude-opus-5-5'` 를 넘깁니다.
 
 ### 안내 후 넘기기 (warm transfer)
 
@@ -244,3 +245,62 @@ await server.close();
 요청 본문은 API 문서의 필드 이름 그대로 객체로 넘깁니다. 요금제나 설정에 따라 일부 경로는 403 으로 거절될 수 있습니다.
 
 자동 재시도도 생겼습니다. 429(요청 제한)는 모든 요청을, 네트워크 오류와 502·503·504 는 조회(GET)만 다시 보냅니다. 전화 걸기나 문자 보내기 같은 요청은 두 번 실행될 수 있어 자동으로 다시 보내지 않습니다. 기본 2회이고 `new KatClient({ maxRetries: 0 })` 으로 끕니다.
+
+## 통화 내용·녹음 받기
+
+```js
+const lines = await kat.getCallTranscript(callId, groupId);   // [{ source: 'AI', role: 'agent', text, timestamp }, ...]
+const summary = await kat.getCallSummary(callId, groupId);    // 요약 글, 없으면 null
+
+await kat.downloadRecording(callId, groupId, { path: 'call.wav' });                       // 두 사람 목소리가 섞인 녹음
+await kat.downloadRecording(callId, groupId, { track: 'customer', path: 'customer.wav' }); // 손님 목소리만
+const buf = await kat.downloadRecording(callId, groupId, { track: 'agent' });              // path 를 빼면 Buffer
+```
+
+- 대화 내용은 AI 가 받은 부분(`sttAI`)이 먼저, 사람이 이어받은 부분(`sttDirect`)이 뒤에 옵니다. 이미 받아 둔 통화 기록이 있으면 `callTranscript(call)` 로 같은 목록을 만듭니다.
+- 녹음하지 않은 통화는 빈 목록·`null` 입니다. 받아쓰기와 요약은 통화가 끝나고 조금 뒤에 저장됩니다.
+- 녹음 주소는 시간이 지나면 만료됩니다. `downloadRecording` 은 받을 때마다 통화 기록을 새로 읽고, 그사이 만료되면(403) 한 번 더 읽어 받습니다. 파일이 없으면 `KatError`(code `NO_RECORDING`). API 키는 녹음 저장소 주소로 보내지 않습니다.
+- `source: 'ai' | 'direct'` 로 AI 부분·사람 부분을 고릅니다(기본 `'auto'`).
+- 화자별 녹음 주소만 필요하면 `getCallHistory(id, groupId, { includeTracks: true })`·`listCallHistory({ groupId, includeTracks: true })` 를 씁니다. `recordingAI.customer`·`recordingAI.agent` 에 `url`·`expiresAt`·`contentLength`·`contentType` 이 붙습니다.
+
+AI 발신 한 건의 결과: `await kat.getAiOutboundAnalysis(groupId, requestId)` → `{ status, analysisStatus, summary, transcript, call }`. `analysisStatus` 가 `PENDING` 이면 아직 처리 중, `NOT_APPLICABLE` 이면 녹음하지 않은 통화입니다.
+
+## 목록 전부 돌기
+
+```js
+for await (const call of kat.iterateCallHistory({ groupId })) { /* 최신 순 */ }
+for await (const call of kat.iterateCallHistory({ groupId, updatedAfter: last })) last = call.updatedAt; // 바뀐 통화, 오래된 변경부터
+for await (const c of kat.iterateAiOutboundCalls(groupId, { status: 'QUEUED' })) { /* 대기 중인 AI 발신 */ }
+for await (const m of kat.iterateKakaoMessages({ groupId, resultStatus: 'FAILED' })) { /* 실패한 알림톡 */ }
+```
+
+페이지는 필요할 때만 요청합니다(`pageSize` 기본 100). `updatedAfter` 로 읽을 때 같은 초에 바뀐 통화가 페이지 경계에 걸려도 빠지지 않고, 이미 준 통화는 다시 주지 않습니다.
+
+## 통화 안내 음성 파일
+
+```js
+await kat.uploadCallAnnouncementAudio(groupId, 'hello.wav', { direction: 'INBOUND' });   // 경로·Buffer·Blob
+await kat.downloadCallAnnouncementAudio(groupId, { direction: 'INBOUND', path: 'now.wav' });
+await kat.deleteCallAnnouncementAudio(groupId, { direction: 'INBOUND' });                // 기본 문구로 돌아감
+```
+
+WAV(16비트 PCM·μ-law) 또는 MP3, 5MB·20초 이내. `direction` 을 빼면 받는 전화·거는 전화 둘 다입니다. 전화에 반영되기까지 최대 5분 걸립니다. 채팅 이미지는 `uploadChatMedia([...])`(이미지 1~3개, 개당 10MB)로 올리고 돌려받은 `urls` 를 채팅 메시지의 `imageList` 에 넣습니다.
+
+## 걸려 온 전화를 웹훅으로 정하기
+
+번호의 받는 방식이 「웹훅이 결정」이면 전화가 올 때 `CALL_INCOMING` 웹훅(`data.decide` 가 true)이 옵니다. **5초 안에** 받을 곳을 JSON 으로 답해야 합니다(`INCOMING_CALL_TIMEOUT_MS`). 늦거나 틀린 답이면 번호의 대체 방식으로 받고, 웹훅은 다시 오지 않습니다.
+
+```js
+import { constructWebhookEvent, IncomingCallAnswer } from '@katcloud/sdk';
+
+const event = constructWebhookEvent(rawBody, req.headers, secret);
+if (event.eventType === 'CALL_INCOMING' && event.data.decide) {
+  const answer = event.data.from.startsWith('010')
+    ? IncomingCallAnswer.aiAgent(12)
+    : IncomingCallAnswer.forward(['01012345678', ['0212345678', 20]]);
+  // 그 밖에: .sip(), .stream('wss://...', { codec: 'PCMU' }), .human(), .reject({ busy: true })
+  res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
+}
+```
+
+웹훅 처리 안에서 오래 걸리는 일을 하지 말고 미리 정해 둔 규칙으로 바로 답하세요. 빌더는 서버가 거절할 값(5~60초 밖의 `timeoutSec`, 번호 6개 이상, `wss://` 가 아닌 주소, 4KB 넘는 `metadata`)을 미리 막습니다.

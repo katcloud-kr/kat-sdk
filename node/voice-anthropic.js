@@ -45,13 +45,15 @@ export function _toAnthropic(messages, kept) {
 
 /**
  * Claude as the text model, through the official `@anthropic-ai/sdk` package (install it next to this one).
+ * The default model is claude-haiku-5-5: on calls it answers in about 4-6 s where Opus 5.5 took about 11 s;
+ * pass `model: 'claude-opus-5-5'` for Opus.
  * Without `apiKey` the package reads ANTHROPIC_API_KEY. `effort` ('low' by default, which answers soonest)
  * sets how much the model thinks before it speaks; pass null for a model that has no such setting.
  * `options` is merged into the request, and `client` lets you pass your own Anthropic client.
  * @param {{ apiKey?: string, model?: string, maxTokens?: number, effort?: string | null, options?: object, client?: any }} [opts]
  */
 export function anthropicChat(opts = {}) {
-  const { apiKey, model = 'claude-opus-5-5', maxTokens = 4096, effort = 'low', options } = opts;
+  const { apiKey, model = 'claude-haiku-5-5', maxTokens = 4096, effort = 'low', options } = opts;
   const kept = new Map(); // tool-call id -> that turn exactly as Claude wrote it
   let client = opts.client;
   const connect = async () => {
