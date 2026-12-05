@@ -2,7 +2,9 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { test } from 'node:test';
+import { CallTrace } from '../voice-trace.js';
 import {
+  Call,
   FakePhone,
   MediaStreamServer,
   StreamEvent,
@@ -50,7 +52,7 @@ test('call: warm transfer messages, tracks and briefing', async () => {
         (seen.tracks ??= []).push(event.track);
         if (event.track === 'agent') call.cancelTransfer();
       } else if (event.type === 'transfer.failed') {
-        seen.afterFailed = call.briefing;
+        seen.afterFailed = [call.briefing, call.transferResult];
         call.bridgeTransfer();
         return;
       }
@@ -81,7 +83,41 @@ test('call: warm transfer messages, tracks and briefing', async () => {
   const controls = messages.filter((m) => m.event.startsWith('transfer.'));
   assert.deepEqual(controls.map((m) => m.event), ['transfer.cancel', 'transfer.bridge']);
   for (const m of controls) assert.deepEqual(Object.keys(m).sort(), ['event', 'streamSid']);
-  assert.deepEqual(seen, { briefing: true, tracks: ['agent'], afterFailed: false });
+  assert.deepEqual(seen, { briefing: true, tracks: ['agent'], afterFailed: [false, 'failed:CANCELLED'] });
+});
+
+test('call: transfer.bridged ends the briefing and sets transferResult', async () => {
+  const seen = [];
+  const handler = async (call) => {
+    seen.push(call.transferResult);
+    call.transfer(STAFF, { warm: true });
+    for await (const event of call) {
+      if (event.type.startsWith('transfer.') || event.type === 'stop') seen.push([event.type, call.briefing, call.transferResult]);
+    }
+  };
+  await withPhone(handler, async (phone) => {
+    await phone.waitFor('transfer');
+    phone.answerTransfer({ number: STAFF, warm: true });
+    await sleep(50);
+    await phone.bridged('timeout');
+  });
+  assert.deepEqual(seen, [
+    null,
+    ['transfer.answered', true, 'briefing'],
+    ['transfer.bridged', false, 'bridged:timeout'],
+    ['stop', false, 'bridged:timeout'],
+  ]);
+});
+
+test('trace: the transfer result goes on the call span', () => {
+  const span = { attributes: {}, events: [], setAttribute(k, v) { this.attributes[k] = v; }, addEvent(n, a) { this.events.push([n, a]); }, end() {} };
+  const call = { callId: 'c1', streamId: 's1', transferResult: null };
+  call._trace = new CallTrace(call, null);
+  call._trace.span = span;
+  Call.prototype._transferEvent.call(call, new StreamEvent('transfer.bridged', { transfer: { mode: 'warm', reason: 'request' } }));
+  call._trace.finish();
+  assert.deepEqual(span.attributes, { 'katcloud.transfer_result': 'bridged:request' });
+  assert.deepEqual(span.events, [['transfer bridged', { 'katcloud.reason': 'request' }]]);
 });
 
 test('call: audio() leaves out the staff member', async () => {
@@ -201,7 +237,9 @@ test('pipeline: brief the staff member, then bridge', async () => {
       await phone.sendAudio(Buffer.alloc(320, 2), { realtime: false, track: 'agent' }); // "네, 말씀하세요"
       const bridge = await phone.waitFor('transfer.bridge');
       await sleep(100);
-      return { transfer, bridge, staffFrames: s.appended() - before, messages: [...phone.messages] };
+      const staffFrames = s.appended() - before;
+      await phone.bridged(); // KAT reports the bridge, then ends the stream
+      return { transfer, bridge, staffFrames, messages: [...phone.messages] };
     },
     { warmTransfer: true, bridgeTimeoutSec: 40 },
   );
@@ -218,6 +256,7 @@ test('pipeline: brief the staff member, then bridge', async () => {
   assert.ok(after.includes('media'));
   assert.equal(out.staffFrames, 0); // the staff member's voice does not reach the model
   assert.ok(events.some((e) => e.type === 'briefing' && e.text === SUMMARY));
+  assert.deepEqual(events.at(-1), { type: 'transfer.bridged', reason: 'request' });
   assert.equal(s.chat.length, 1);
 });
 

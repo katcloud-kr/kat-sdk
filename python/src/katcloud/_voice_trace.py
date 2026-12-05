@@ -101,6 +101,9 @@ class CallTrace:
         else:
             log.info("%s: ended after %.1fs", self._label(), seconds)
         if self._span is not None:
+            result = getattr(self.call, "transfer_result", None)
+            if result:  # "bridged:request", "failed:NO_TARGET_ANSWERED", ...: never a phone number
+                self._span.set_attribute("katcloud.transfer_result", result)
             if error is not None:
                 _Span(self._span).error(error)
             self._span.end()

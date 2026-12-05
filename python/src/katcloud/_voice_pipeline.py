@@ -592,8 +592,10 @@ def pipeline(
     caller is connected once it has played. If the staff member hangs up
     first, the caller comes back to the model. ``bridge_timeout`` (1-120 s,
     KAT's default 30) connects them anyway when the briefing takes longer.
+    Once connected, ``on_event`` gets ``{"type": "transfer.bridged", "reason":
+    "request" | "timeout"}`` and ``call.transfer_result`` says the same.
     ``on_event(call, event)`` receives ``{"type": "transcript" | "dtmf" |
-    "speech" | "briefing" | "tool_call" | "error", ...}``.
+    "speech" | "briefing" | "transfer.bridged" | "tool_call" | "error", ...}``.
     """
     if warm_transfer and bridge_timeout is not None:
         from .voice import check_bridge_timeout
@@ -736,6 +738,8 @@ def pipeline(
                     if event.payload and event.track != "agent":  # the staff member's words are not for the model
                         await session.send(event.audio)
                     continue
+                if event.type == "transfer.bridged":
+                    await notify({"type": "transfer.bridged", "reason": (event.data.get("transfer") or {}).get("reason")})
                 result = await toolbox.phone_event(event)
                 if result == "end":
                     return

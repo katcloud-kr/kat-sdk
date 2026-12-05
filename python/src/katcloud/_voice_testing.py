@@ -356,12 +356,17 @@ class FakePhone:
         the handler is now briefing the staff member. Reply with
         ``send_audio(..., track="agent")`` for their voice, and
         ``send_event("transfer.failed", {"reason": "AGENT_HANGUP", "mode": "warm", "resumed": True})``
-        or :meth:`hangup` (``stop``, as after a bridge) to end the briefing.
+        or :meth:`bridged` to end the briefing.
         """
         data: Dict[str, Any] = {"number": number, "index": index}
         if warm:
             data.update(mode="warm", bridgeTimeoutSec=bridge_timeout)
         await self.send_event("transfer.answered", data)
+
+    async def bridged(self, reason: str = "request") -> None:
+        """A warm transfer is connected, as KAT reports it: ``transfer.bridged``, then ``stop`` and the stream closes."""
+        await self.send_event("transfer.bridged", {"mode": "warm", "reason": reason})
+        await self.hangup()
 
     async def hangup(self) -> None:
         """The caller hangs up: send ``stop`` and close the connection."""

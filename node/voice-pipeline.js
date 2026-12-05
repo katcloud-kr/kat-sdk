@@ -406,8 +406,10 @@ export function _dropUnansweredToolCalls(history) {
  * staff member; when they answer, the summary is spoken to them alone (the caller hears hold music) and the
  * caller is connected once it has played. If the staff member hangs up first, the caller comes back to the
  * model. `bridgeTimeoutSec` (1-120, KAT's default 30) connects them anyway when the briefing takes longer.
- * `onEvent(call, event)` receives `{ type: 'transcript' | 'dtmf' | 'speech' | 'briefing' | 'tool_call' |
- * 'error', ... }`.
+ * Once connected, `onEvent` gets `{ type: 'transfer.bridged', reason: 'request' | 'timeout' }` and
+ * `call.transferResult` says the same.
+ * `onEvent(call, event)` receives `{ type: 'transcript' | 'dtmf' | 'speech' | 'briefing' | 'transfer.bridged' |
+ * 'tool_call' | 'error', ... }`.
  * @param {{ stt: object, llm: object, tts: object, instructions: string, greeting?: string, tools?: object[],
  *   hangup?: boolean, transferTo?: Array<string | { number: string, timeoutSec?: number }>,
  *   onEvent?: (call: any, event: any) => any, maxToolRounds?: number, dtmf?: boolean,
@@ -567,6 +569,7 @@ export function pipeline(opts) {
           if (event.payload && event.track !== 'agent') session.send(event.audio); // the staff member's words are not for the model
           continue;
         }
+        if (event.type === 'transfer.bridged') await notify({ type: 'transfer.bridged', reason: event.data?.transfer?.reason ?? null });
         const result = toolbox.phoneEvent(event);
         if (result === 'end') return;
         if (result === 'briefing') {

@@ -2,6 +2,16 @@
 
 Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 번호로 함께 나갑니다. 최신 버전이 위에 있습니다.
 
+## 0.14.0 (2026-12-05)
+
+KAT Cloud 서버의 안내 후 넘기기(warm transfer) 기능이 있어야 동작합니다.
+
+- 안내 후 넘기기: `call.transfer(..., warm=True, bridge_timeout=30)` / `call.transfer(targets, { warm: true, bridgeTimeoutSec: 30 })`. 직원이 받으면 직원에게만 먼저 말하고(손님은 대기음), `bridge_transfer()` / `bridgeTransfer()` 로 연결, `cancel_transfer()` / `cancelTransfer()` 로 취소.
+- 새 이벤트·속성: `transfer.bridged`(연결됨, `reason` 은 `request`·`timeout`), `event.track`(`inbound`·`agent`), `call.briefing`, `call.transfer_result` / `call.transferResult`(`bridged:request` 등, 통화 span 속성 `katcloud.transfer_result` 에도 남김).
+- 조립형 `pipeline(warm_transfer=True)` / `pipeline({ warmTransfer: true })`: 모델이 쓴 요약을 직원에게 읽어 준 뒤 연결. 직원이 먼저 끊으면 모델에게 돌아옴.
+- `call.audio()`·`call.pcm16()` 은 손님 소리만 줍니다(안내 중 직원 소리 제외).
+- `FakePhone.answer_transfer()` / `answerTransfer()`, `bridged()`, 직원 목소리 보내기(`track="agent"`).
+
 ## 0.13.0 (2026-12-05)
 
 - 통화 기록에 화자별 녹음(`include_tracks` / `includeTracks`): 손님·상담원 목소리를 따로 담은 파일 주소.

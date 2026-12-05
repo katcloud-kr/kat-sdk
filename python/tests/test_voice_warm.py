@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from katcloud import _voice_tools  # noqa: E402
+from katcloud._voice_trace import CallTrace  # noqa: E402
 from katcloud.voice import (  # noqa: E402
     FakePhone,
     MediaStreamServer,
@@ -17,6 +18,7 @@ from katcloud.voice import (  # noqa: E402
     openai_tts,
     pipeline,
 )
+from katcloud import voice  # noqa: E402
 from katcloud.voice import check_bridge_timeout  # noqa: E402
 from test_voice import run  # noqa: E402
 from test_voice_pipeline import Services, tool_call  # noqa: E402
@@ -42,7 +44,7 @@ class LowLevelTests(unittest.TestCase):
                     if event.track == "agent":
                         await call.cancel_transfer()
                 elif event.type == "transfer.failed":
-                    seen["after_failed"] = call.briefing
+                    seen["after_failed"] = (call.briefing, call.transfer_result)
                     await call.bridge_transfer()
                     return
 
@@ -76,7 +78,61 @@ class LowLevelTests(unittest.TestCase):
         self.assertEqual(transfers[2], {"targets": [{"number": STAFF}], "onFail": "hangup", "mode": "warm"})
         self.assertEqual([m["event"] for m in messages if m["event"].startswith("transfer.")], ["transfer.cancel", "transfer.bridge"])
         self.assertTrue(all(set(m) == {"event", "streamSid"} for m in messages if m["event"].startswith("transfer.")))
-        self.assertEqual(seen, {"briefing": True, "tracks": ["agent"], "after_failed": False})
+        self.assertEqual(seen, {"briefing": True, "tracks": ["agent"], "after_failed": (False, "failed:CANCELLED")})
+
+    def test_bridged_event_and_result(self):
+        seen = []
+
+        async def handler(call):
+            seen.append(call.transfer_result)
+            await call.transfer(STAFF, warm=True)
+            async for event in call:
+                if event.type.startswith("transfer.") or event.type == "stop":
+                    seen.append((event.type, call.briefing, call.transfer_result))
+
+        async def go():
+            async with MediaStreamServer(handler, host="127.0.0.1", port=0) as server:
+                async with FakePhone(server) as phone:
+                    await phone.wait_for("transfer")
+                    await phone.answer_transfer(STAFF, warm=True)
+                    await asyncio.sleep(0.05)
+                    await phone.bridged("timeout")
+
+        run(go())
+        self.assertEqual(
+            seen,
+            [
+                None,
+                ("transfer.answered", True, "briefing"),
+                ("transfer.bridged", False, "bridged:timeout"),
+                ("stop", False, "bridged:timeout"),
+            ],
+        )
+
+    def test_result_on_the_call_span(self):
+        class Span:
+            def __init__(self):
+                self.attributes, self.events = {}, []
+
+            def set_attribute(self, key, value):
+                self.attributes[key] = value
+
+            def add_event(self, name, attributes):
+                self.events.append((name, attributes))
+
+            def end(self):
+                pass
+
+        class FakeCall:
+            call_id, stream_id, transfer_result = "c1", "s1", None
+
+        call = FakeCall()
+        trace = call._trace = CallTrace(call)
+        trace._span = span = Span()
+        voice.Call._transfer_event(call, StreamEvent("transfer.bridged", {"transfer": {"mode": "warm", "reason": "request"}}))
+        trace.finish()
+        self.assertEqual(span.attributes, {"katcloud.transfer_result": "bridged:request"})
+        self.assertEqual(span.events, [("transfer bridged", {"katcloud.reason": "request"})])
 
     def test_audio_leaves_out_the_staff_member(self):
         heard = []
@@ -169,7 +225,7 @@ class PipelineTests(unittest.TestCase):
             bridge = await phone.wait_for("transfer.bridge")
             await asyncio.sleep(0.1)
             staff_frames = appended(services) - before
-            await phone.hangup()  # KAT ends the stream after bridging
+            await phone.bridged()  # KAT reports the bridge, then ends the stream
             return transfer, bridge, staff_frames, phone.messages
 
         services, events, (transfer, bridge, staff_frames, messages) = run(
@@ -191,6 +247,7 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("media", [m["event"] for m in events_after])
         self.assertEqual(staff_frames, 0)  # the staff member's voice does not reach the model
         self.assertIn({"type": "briefing", "text": SUMMARY}, events)
+        self.assertEqual(events[-1], {"type": "transfer.bridged", "reason": "request"})
         self.assertEqual(len(services.chat), 1)
 
     def test_staff_hangs_up_before_bridge(self):

@@ -95,6 +95,8 @@ export class CallTrace {
     if (error) this._log('warn', `handler failed after ${seconds}s: ${error?.message ?? error}`);
     else this._log('info', `ended after ${seconds}s`);
     if (this.span) {
+      // "bridged:request", "failed:NO_TARGET_ANSWERED", ...: never a phone number
+      if (this.call.transferResult) this.span.setAttribute('katcloud.transfer_result', this.call.transferResult);
       if (error) wrap(this.span).error(error);
       this.span.end();
       this.span = null;

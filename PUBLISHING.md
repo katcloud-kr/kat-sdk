@@ -87,6 +87,13 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - 코드: `katcloud/_voice_trace.py`, `node/voice-trace.js`. 도구 기록은 Toolbox 에 있어서 네 음성 모델 연결과 pipeline 모두에 적용된다. 차례 span·첫 응답 시간은 pipeline 만.
 - 시험: 가짜 부품으로 로그·span 구조 확인(Python 은 OpenTelemetry 있을 때와 없을 때, Node 는 임시 폴더에 OpenTelemetry 를 깔아 확인). CI 는 Python 만 opentelemetry-sdk 를 깔아 span 까지 본다.
 
+## 0.14.0 (2026-12-05) 메모
+
+- **서버의 안내 후 넘기기(warm transfer) 기능이 운영에 배포된 뒤에만 공개한다.** 그 전에 공개하면 서버가 `mode: "warm"` 을 모르거나 무시해 직원이 받자마자 손님과 이어진다(요약을 읽을 틈이 없다). 공개 전 운영 서버로 실통화 한 번: 안내가 직원에게만 들리는지, 손님 대기음, 직원 목소리 `track: "agent"`, `transfer.bridged` → `stop` 순서.
+- 메시지: 보냄 `transfer`(`mode: "warm"`, `bridgeTimeoutSec` 1~120, 기본 30)·`transfer.bridge`·`transfer.cancel`. 받음 `transfer.answered`(`mode: "warm"`), `media.track: "agent"`, `transfer.bridged`(`mode`, `reason: request|timeout`, `stop` 앞), `transfer.failed`(`CANCELLED`·`AGENT_HANGUP`·`WARM_FAILED`, `resumed: true`).
+- 바로 넘기기 메시지는 그대로(`mode` 를 보내지 않음). 음성 모델 처리기(OpenAI Realtime·Gemini·ElevenLabs·Deepgram)는 안내 후 넘기기를 하지 않는다. pipeline 과 직접 다루는 API 만.
+- `call.transfer_result` 는 `answered`(바로)·`briefing`·`bridged:request|timeout`·`failed:<reason>`. 통화 span 속성 `katcloud.transfer_result` 로 남긴다(번호는 남기지 않음).
+
 ## 0.13.0 (2026-12-05) 메모
 
 - 서버(main bddcdf788 기준)에 이미 있는데 SDK 가 감싸지 않던 REST 기능을 넣었다. 경로·인자·응답 모양은 컨트롤러·DTO·서비스 코드에서 확인했다.

@@ -394,7 +394,7 @@ export function resamplePcm16(pcm, fromRate, toRate) {
 const END = Symbol('end');
 
 /**
- * One message from KAT Cloud: media, dtmf, mark, transfer.ringing/answered/failed or stop. For `media`,
+ * One message from KAT Cloud: media, dtmf, mark, transfer.ringing/answered/bridged/failed or stop. For `media`,
  * `track` says whose audio it is: 'inbound' (the caller) or 'agent' (the staff member, while you brief them
  * during a warm transfer).
  */
@@ -448,8 +448,12 @@ export class Call {
     this.codec = encoding.includes('alaw') ? 'PCMA' : 'PCMU';
     this.ended = false;
     // True while a warm transfer is in its briefing phase: from `transfer.answered` (mode warm) until the call
-    // is bridged (`stop`) or comes back (`transfer.failed`). Audio you send then reaches only the staff member.
+    // is bridged (`transfer.bridged` / `stop`) or comes back (`transfer.failed`). Audio you send then reaches
+    // only the staff member.
     this.briefing = false;
+    // How the last transfer went: null, 'answered' (direct), 'briefing' (warm, staff answered),
+    // 'bridged:request' / 'bridged:timeout' (warm, caller connected) or 'failed:<reason>'.
+    this.transferResult = null;
   }
 
   /** True for the console's connection test (no real caller). */
@@ -458,10 +462,7 @@ export class Call {
   }
 
   _push(event) {
-    if (event !== END) {
-      if (event.type === 'transfer.answered') this.briefing = event.data?.transfer?.mode === 'warm';
-      else if (event.type === 'transfer.failed' || event.type === 'stop') this.briefing = false;
-    }
+    if (event !== END && (event.type.startsWith('transfer.') || event.type === 'stop')) this._transferEvent(event);
     if (event !== END && event.type === 'media') {
       if (this._pendingMedia >= 500) return; // 10 s behind: drop instead of growing
       this._pendingMedia++;
@@ -471,6 +472,21 @@ export class Call {
       this._waiter = null;
       w(event);
     } else this._queue.push(event);
+  }
+
+  _transferEvent(event) {
+    const info = event.data?.transfer ?? {};
+    if (event.type === 'transfer.answered') {
+      this.briefing = info.mode === 'warm';
+      this.transferResult = this.briefing ? 'briefing' : 'answered';
+    } else if (event.type === 'transfer.bridged') {
+      this.briefing = false;
+      this.transferResult = `bridged:${info.reason || 'request'}`;
+      traceOf(this).event('transfer bridged', { reason: info.reason });
+    } else if (event.type === 'transfer.failed') {
+      this.briefing = false;
+      this.transferResult = `failed:${info.reason || 'UNKNOWN'}`;
+    } else if (event.type === 'stop') this.briefing = false;
   }
 
   async *[Symbol.asyncIterator]() {
@@ -539,11 +555,14 @@ export class Call {
    * member, and theirs arrives as `media` with `track === 'agent'`. Brief them, then `bridgeTransfer()` to
    * connect the caller, or `cancelTransfer()` to hang up on the staff member and carry on with the caller.
    * `bridgeTimeoutSec` (1-120, 30 when left out): KAT connects them by itself when you have not bridged by then.
+   * Once they are connected a `transfer.bridged` event arrives (`reason`: 'request' or 'timeout'), then `stop`.
+   * `transferResult` follows the outcome.
    */
   transfer(targets, { onFail = 'hangup', warm = false, bridgeTimeoutSec } = {}) {
     const list = (Array.isArray(targets) ? targets : [targets]).map((t) =>
       typeof t === 'object' ? t : { number: String(t) },
     );
+    this.transferResult = null;
     const body = { targets: list, onFail };
     if (warm) {
       body.mode = 'warm';
@@ -553,7 +572,8 @@ export class Call {
   }
   /**
    * Warm transfer: connect the caller to the staff member you have briefed. Send it after
-   * `transfer.answered`; earlier it is ignored. The stream then ends (`stop`), as with a direct transfer.
+   * `transfer.answered`; earlier it is ignored. KAT answers with `transfer.bridged` and the stream then ends
+   * (`stop`), as with a direct transfer.
    */
   bridgeTransfer() {
     return this._send({ event: 'transfer.bridge' });

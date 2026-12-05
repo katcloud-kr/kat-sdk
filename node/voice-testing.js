@@ -309,10 +309,16 @@ export class FakePhone {
    * A staff member answers the transfer: `transfer.answered`. With `warm: true` it is a warm transfer's answer
    * (`mode: 'warm'`): the handler is now briefing the staff member. Reply with `sendAudio(..., { track: 'agent' })`
    * for their voice, and `sendEvent('transfer.failed', { reason: 'AGENT_HANGUP', mode: 'warm', resumed: true })`
-   * or `hangup()` (`stop`, as after a bridge) to end the briefing.
+   * or `bridged()` to end the briefing.
    */
   answerTransfer({ number = '01012345678', index = 0, warm = false, bridgeTimeoutSec = 30 } = {}) {
     return this.sendEvent('transfer.answered', { number, index, ...(warm ? { mode: 'warm', bridgeTimeoutSec } : {}) });
+  }
+
+  /** A warm transfer is connected, as KAT reports it: `transfer.bridged`, then `stop` and the stream closes. */
+  async bridged(reason = 'request') {
+    this.sendEvent('transfer.bridged', { mode: 'warm', reason });
+    await this.hangup();
   }
 
   /** The caller hangs up: send `stop` and close the connection. */

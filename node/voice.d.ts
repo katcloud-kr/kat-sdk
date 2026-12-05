@@ -41,6 +41,7 @@ export type StreamEventType =
   | 'mark'
   | 'transfer.ringing'
   | 'transfer.answered'
+  | 'transfer.bridged'
   | 'transfer.failed'
   | 'stop'
   | (string & {});
@@ -78,6 +79,11 @@ export declare class Call implements AsyncIterable<StreamEvent> {
    * is bridged (`stop`) or comes back (`transfer.failed`). Audio you send then reaches only the staff member.
    */
   briefing: boolean;
+  /**
+   * How the last transfer went: null, 'answered' (direct), 'briefing' (warm, staff answered),
+   * 'bridged:request' / 'bridged:timeout' (warm, caller connected) or 'failed:<reason>'.
+   */
+  transferResult: 'answered' | 'briefing' | 'bridged:request' | 'bridged:timeout' | `failed:${string}` | (string & {}) | null;
   readonly isTest: boolean;
   [Symbol.asyncIterator](): AsyncIterator<StreamEvent>;
   /** The caller's audio only (the staff member's audio during a warm transfer is left out). */
@@ -338,6 +344,8 @@ export type PipelineEvent =
   | { type: 'speech'; text: string }
   /** Warm transfer: the summary spoken to the staff member before the caller is connected. */
   | { type: 'briefing'; text: string }
+  /** Warm transfer: the caller and the staff member were connected. */
+  | { type: 'transfer.bridged'; reason: 'request' | 'timeout' | null }
   | { type: 'tool_call'; name: string; arguments: string }
   | { type: 'error'; error: any };
 
@@ -423,6 +431,8 @@ export declare class FakePhone {
   sendEvent(event: string, data?: Record<string, any>): boolean;
   /** A staff member answers the transfer (`transfer.answered`); `warm: true` for a warm transfer's answer. */
   answerTransfer(opts?: { number?: string; index?: number; warm?: boolean; bridgeTimeoutSec?: number }): boolean;
+  /** A warm transfer is connected: `transfer.bridged`, then `stop`. */
+  bridged(reason?: 'request' | 'timeout'): Promise<void>;
   hangup(): Promise<void>;
 }
 

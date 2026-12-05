@@ -228,7 +228,7 @@ class StreamEvent:
     """One message from KAT Cloud during a call.
 
     ``type`` is ``media``, ``dtmf``, ``mark``, ``transfer.ringing``,
-    ``transfer.answered``, ``transfer.failed`` or ``stop``. ``audio`` holds the
+    ``transfer.answered``, ``transfer.bridged``, ``transfer.failed`` or ``stop``. ``audio`` holds the
     audio for ``media`` (raw G.711 in the call's codec), ``digit`` the key for
     ``dtmf``, ``name`` the mark name. ``data`` is the full message.
 
@@ -290,8 +290,12 @@ class Call:
         self.codec: str = "PCMA" if "alaw" in encoding else "PCMU"
         self.ended = False
         # True while a warm transfer is in its briefing phase: from ``transfer.answered`` (mode warm) until the
-        # call is bridged (``stop``) or comes back (``transfer.failed``). Audio you send then reaches only the staff.
+        # call is bridged (``transfer.bridged`` / ``stop``) or comes back (``transfer.failed``). Audio you send
+        # then reaches only the staff member.
         self.briefing = False
+        # How the last transfer went: None, "answered" (direct), "briefing" (warm, staff answered),
+        # "bridged:request" / "bridged:timeout" (warm, caller connected) or "failed:<reason>".
+        self.transfer_result: Optional[str] = None
 
     @property
     def is_test(self) -> bool:
@@ -301,16 +305,28 @@ class Call:
     # ---- receiving
 
     def _push(self, event: Any) -> None:
-        if isinstance(event, StreamEvent):
-            if event.type == "transfer.answered":
-                self.briefing = (event.data.get("transfer") or {}).get("mode") == "warm"
-            elif event.type in ("transfer.failed", "stop"):
-                self.briefing = False
+        if isinstance(event, StreamEvent) and (event.type.startswith("transfer.") or event.type == "stop"):
+            self._transfer_event(event)
         if isinstance(event, StreamEvent) and event.type == "media":
             if self._pending_media >= 500:  # 10 s behind: drop instead of growing
                 return
             self._pending_media += 1
         self._queue.put_nowait(event)
+
+    def _transfer_event(self, event: StreamEvent) -> None:
+        info = event.data.get("transfer") or {}
+        if event.type == "transfer.answered":
+            self.briefing = info.get("mode") == "warm"
+            self.transfer_result = "briefing" if self.briefing else "answered"
+        elif event.type == "transfer.bridged":
+            self.briefing = False
+            self.transfer_result = "bridged:%s" % (info.get("reason") or "request")
+            trace_of(self).event("transfer bridged", reason=info.get("reason"))
+        elif event.type == "transfer.failed":
+            self.briefing = False
+            self.transfer_result = "failed:%s" % (info.get("reason") or "UNKNOWN")
+        elif event.type == "stop":
+            self.briefing = False
 
     def __aiter__(self) -> AsyncIterator[StreamEvent]:
         return self._events()
@@ -398,9 +414,13 @@ class Call:
         them, then call :meth:`bridge_transfer` to connect the caller, or
         :meth:`cancel_transfer` to hang up on the staff member and carry on
         with the caller. ``bridge_timeout`` (1-120 s, 30 when left out): KAT
-        connects them by itself when you have not bridged by then.
+        connects them by itself when you have not bridged by then. Once they
+        are connected a ``transfer.bridged`` event arrives (``reason``:
+        ``"request"`` or ``"timeout"``), then ``stop``. :attr:`transfer_result`
+        follows the outcome.
         """
         targets = [n if isinstance(n, dict) else {"number": str(n)} for n in numbers]
+        self.transfer_result = None
         body: Dict[str, Any] = {"targets": targets, "onFail": on_fail}
         if warm:
             body["mode"] = "warm"
@@ -411,8 +431,9 @@ class Call:
     async def bridge_transfer(self) -> bool:
         """Warm transfer: connect the caller to the staff member you have briefed.
 
-        Send it after ``transfer.answered``; earlier it is ignored. The stream
-        then ends (``stop``), as with a direct transfer.
+        Send it after ``transfer.answered``; earlier it is ignored. KAT answers
+        with ``transfer.bridged`` and the stream then ends (``stop``), as with
+        a direct transfer.
         """
         return await self._send({"event": "transfer.bridge"})
 
