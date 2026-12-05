@@ -27,7 +27,9 @@ const HELP = `kat — KAT Cloud CLI (https://katcloud.kr/docs/api)
   kat sms result <chatId>
 
   kat calls list --group <id> [--limit N] [--offset N] [--updated-after ISO] [--phone N] [--keyword K] [--channel id]
-  kat calls get <callHistoryId> --group <id>
+  kat calls get <callHistoryId> --group <id> [--tracks]
+  kat calls transcript <callHistoryId> --group <id>       대화 내용 (--json 이면 JSON)
+  kat calls recording <callHistoryId> --group <id> -o <파일.wav> [--track mixed|customer|agent] [--source auto|ai|direct]
 
   kat call ai --group <id> --data '<JSON>' | --data-file <path> [--idempotency-key <키>]
   kat call ai status <requestId> --group <id>
@@ -73,6 +75,10 @@ const OPTIONS = {
   timestamp: { type: 'string' },
   signature: { type: 'string' },
   'body-file': { type: 'string' },
+  output: { type: 'string', short: 'o' },
+  track: { type: 'string' },
+  source: { type: 'string' },
+  tracks: { type: 'boolean' },
 };
 
 class UsageError extends Error {}
@@ -199,7 +205,23 @@ async function main(argv) {
             limit: int(values.limit, 'limit'),
           }),
         );
-      if (sub === 'get') return print(await kat.getCallHistory(arg(rest, 0, 'callHistoryId'), groupId));
+      if (sub === 'get')
+        return print(await kat.getCallHistory(arg(rest, 0, 'callHistoryId'), groupId, { includeTracks: values.tracks }));
+      if (sub === 'transcript') {
+        const lines = await kat.getCallTranscript(arg(rest, 0, 'callHistoryId'), groupId);
+        if (values.json) return print(lines);
+        if (!lines.length) return void process.stderr.write('대화 내용이 없습니다 (녹음하지 않았거나 아직 처리 중).\n');
+        for (const l of lines) process.stdout.write(`[${l.source}] ${l.role ?? '?'}: ${l.text ?? ''}\n`);
+        return;
+      }
+      if (sub === 'recording') {
+        const path = await kat.downloadRecording(arg(rest, 0, 'callHistoryId'), groupId, {
+          path: need(values, 'output'),
+          track: values.track ?? 'mixed',
+          source: values.source ?? 'auto',
+        });
+        return void process.stderr.write(`저장했습니다: ${path}\n`);
+      }
       break;
     }
 

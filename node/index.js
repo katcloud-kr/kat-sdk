@@ -6,7 +6,7 @@
 
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 
-export const VERSION = '0.12.2';
+export const VERSION = '0.13.0';
 export const DEFAULT_BASE_URL = 'https://api.katcloud.kr';
 export const TIMESTAMP_HEADER = 'X-Webhook-Timestamp';
 export const SIGNATURE_HEADER = 'X-Webhook-Signature';
@@ -66,6 +66,152 @@ function unwrap(body) {
 
 const seg = (v) => encodeURIComponent(String(v));
 
+/** @param {string} text */
+function parseText(text) {
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * Flatten a call history record's `sttAI` and `sttDirect` into one list:
+ * `{ source: 'AI' | 'DIRECT', role, text, timestamp }`. AI lines first, then the human part.
+ * `timestamp` is seconds as sent by the server, or null. Empty when the call was not recorded.
+ * @param {Record<string, any>} call
+ */
+export function callTranscript(call) {
+  const out = [];
+  for (const [source, key] of [['AI', 'sttAI'], ['DIRECT', 'sttDirect']]) {
+    for (const line of call?.[key] ?? []) {
+      out.push({ source, role: line.role ?? null, text: line.text ?? null, timestamp: line.timestamp ?? null });
+    }
+  }
+  return out;
+}
+
+function pickRecording(call, source, track) {
+  if (!['auto', 'ai', 'direct'].includes(source)) throw new Error('source must be "auto", "ai" or "direct"');
+  if (!['mixed', 'customer', 'agent'].includes(track)) throw new Error('track must be "mixed", "customer" or "agent"');
+  const keys = source === 'ai' ? ['recordingAI'] : source === 'direct' ? ['recordingDirect'] : ['recordingAI', 'recordingDirect'];
+  for (const key of keys) {
+    const rec = call?.[key];
+    if (!rec) continue;
+    const found = track === 'mixed' ? rec : rec[track];
+    if (found?.url) return found;
+  }
+  return null;
+}
+
+/** ISO time `seconds` later (negative: earlier), written like the server (`toISOString`). */
+const shiftIso = (iso, seconds) => new Date(Date.parse(iso) + seconds * 1000).toISOString();
+
+const SEP = '\u0000';
+
+/** Pagination state shared by the iterators (same rules as the Python SDK). */
+class Pager {
+  constructor(kind, query, pageSize = 100) {
+    this.kind = kind;
+    this.pageSize = Math.max(1, Math.min(100, Math.trunc(pageSize) || 100));
+    this.query = clean(query);
+    this.done = false;
+    this.offset = 0;
+    this.cursor = null;
+    this.seen = new Set();
+    this.after = this.query.updatedAfter ?? null;
+  }
+
+  nextQuery() {
+    if (this.done) return null;
+    const q = { ...this.query, limit: this.pageSize };
+    if (this.kind === 'ai_outbound') {
+      if (this.cursor) q.cursor = this.cursor;
+    } else if (this.kind === 'call_history' && this.after !== null) {
+      q.updatedAfter = this.after;
+      if (this.offset) q.offset = this.offset;
+    } else {
+      q.offset = this.offset;
+    }
+    return q;
+  }
+
+  take(page) {
+    page = page ?? {};
+    if (this.kind === 'ai_outbound') {
+      const items = page.items ?? [];
+      this.cursor = page.nextCursor ?? null;
+      this.done = !this.cursor || items.length === 0;
+      return items;
+    }
+    if (this.kind === 'kakao') {
+      const items = page.items ?? [];
+      this.offset += items.length;
+      this.done = items.length === 0 || (Number.isInteger(page.total) && this.offset >= page.total);
+      return items;
+    }
+    const items = page.data ?? [];
+    const full = items.length >= this.pageSize;
+    if (this.after === null) {
+      this.offset += items.length;
+      this.done = !full || (Number.isInteger(page.total) && this.offset >= page.total);
+      const fresh = items.filter((c) => !this.seen.has(c.callHistoryId));
+      for (const c of items) this.seen.add(c.callHistoryId);
+      return fresh;
+    }
+    // updatedAfter: the server returns updatedAt > after, oldest first, stored to the second.
+    // Restart one second before the last time so calls sharing that second are not skipped.
+    const fresh = [];
+    for (const c of items) {
+      const key = c.callHistoryId + SEP + c.updatedAt;
+      if (!this.seen.has(key)) {
+        this.seen.add(key);
+        fresh.push(c);
+      }
+    }
+    const last = items.length ? items[items.length - 1].updatedAt : null;
+    if (!full || !last) {
+      this.done = true;
+      return fresh;
+    }
+    const restart = shiftIso(last, -1);
+    if (fresh.length && restart !== this.after) {
+      this.after = restart;
+      this.offset = 0;
+      for (const key of this.seen) if ((key.split(SEP)[1] ?? '') < restart) this.seen.delete(key);
+    } else {
+      this.offset += items.length; // the page did not move past one second: step through it
+    }
+    return fresh;
+  }
+}
+
+/**
+ * A file to upload -> [Blob, name]. Accepts a Blob/File, Uint8Array/Buffer/ArrayBuffer,
+ * a file path (string), or `{ name, data, type? }`.
+ */
+async function toBlob(file, defaultName) {
+  if (typeof Blob !== 'undefined' && file instanceof Blob) return [file, file.name ?? defaultName];
+  if (typeof file === 'string') {
+    const { readFile } = await import('node:fs/promises');
+    const { basename } = await import('node:path');
+    return [new Blob([await readFile(file)]), basename(file)];
+  }
+  if (file instanceof Uint8Array || file instanceof ArrayBuffer) return [new Blob([file]), defaultName];
+  if (file && typeof file === 'object' && 'data' in file) {
+    return [new Blob([file.data], file.type ? { type: file.type } : {}), file.name ?? defaultName];
+  }
+  throw new TypeError('file must be a Blob, bytes, a file path or { name, data, type? }');
+}
+
+async function writeOrReturn(bytes, path) {
+  if (path === undefined || path === null) return bytes;
+  const { writeFile } = await import('node:fs/promises');
+  await writeFile(path, bytes);
+  return path;
+}
+
 export class KatClient {
   /**
    * @param {{ apiKey?: string, baseUrl?: string, timeoutMs?: number, maxRetries?: number, fetch?: typeof fetch }} [options]
@@ -91,28 +237,41 @@ export class KatClient {
    * @param {{ query?: Record<string, any>, body?: any, headers?: Record<string, string>, rawBody?: any }} [opts]
    */
   async request(method, path, opts = {}) {
-    let url = this.baseUrl + path;
-    if (opts.query) {
-      const qs = new URLSearchParams();
-      for (const [k, v] of Object.entries(clean(opts.query))) qs.append(k, String(v));
-      const s = qs.toString();
-      if (s) url += '?' + s;
-    }
     /** @type {Record<string, string>} */
-    const headers = {
-      'x-api-key': this.apiKey,
-      accept: 'application/json',
-      'user-agent': `katcloud-node/${VERSION}`,
-    };
+    const headers = { accept: 'application/json' };
     let body = opts.rawBody;
     if (opts.body !== undefined && opts.rawBody === undefined) {
       body = JSON.stringify(opts.body);
       headers['content-type'] = 'application/json';
     }
     Object.assign(headers, opts.headers ?? {});
+    const res = await this._send(method, this._url(path, opts.query), headers, body, true);
+    const parsed = parseText(await res.text());
+    if (!res.ok) throw KatError.fromResponse(res.status, parsed);
+    return unwrap(parsed);
+  }
 
-    // Retries only what is safe: 429 for every method (the server refused, nothing ran);
-    // network errors and 502/503/504 for GET only (a POST may have run).
+  /** @param {string} path @param {Record<string, any>} [query] */
+  _url(path, query) {
+    let url = this.baseUrl + path;
+    if (query) {
+      const qs = new URLSearchParams();
+      for (const [k, v] of Object.entries(clean(query))) qs.append(k, String(v));
+      const s = qs.toString();
+      if (s) url += '?' + s;
+    }
+    return url;
+  }
+
+  /**
+   * fetch with retries. Retries only what is safe: 429 for every method (the server refused,
+   * nothing ran); network errors and 502/503/504 for GET only (a POST may have run).
+   * `withKey` false is for presigned storage URLs, which must not get the API key.
+   */
+  async _send(method, url, extraHeaders, body, withKey) {
+    /** @type {Record<string, string>} */
+    const headers = { 'user-agent': `katcloud-node/${VERSION}`, ...extraHeaders };
+    if (withKey) headers['x-api-key'] = this.apiKey;
     let res;
     for (let attempt = 0; ; attempt++) {
       const canRetry = attempt < this.maxRetries;
@@ -127,23 +286,20 @@ export class KatClient {
         throw new KatError(0, 'NETWORK_ERROR', `${method} ${url} failed: ${err?.message ?? err}`);
       }
       const retryable = res.status === 429 || (method === 'GET' && [502, 503, 504].includes(res.status));
-      if (!retryable || !canRetry) break;
+      if (!retryable || !canRetry) return res;
       const header = res.headers?.get?.('retry-after');
       const after = header ? Number(header) : NaN;
       if (Number.isFinite(after) && after >= 0) delayMs = Math.min(30_000, after * 1000);
       await this._sleep(delayMs);
     }
-    const text = await res.text();
-    let parsed;
-    if (text) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = text;
-      }
-    }
-    if (!res.ok) throw KatError.fromResponse(res.status, parsed);
-    return unwrap(parsed);
+  }
+
+  /** Like `request` but returns the raw bytes (audio files). */
+  async _requestBytes(method, path, query) {
+    const res = await this._send(method, this._url(path, query), { accept: '*/*' }, undefined, true);
+    const bytes = Buffer.from(await res.arrayBuffer());
+    if (!res.ok) throw KatError.fromResponse(res.status, parseText(bytes.toString('utf8')));
+    return bytes;
   }
 
   // ---------------------------------------------------------------- auth
@@ -225,16 +381,77 @@ export class KatClient {
   // ---------------------------------------------------------------- call history
 
   /**
-   * `GET /call-history`. For polling pass `updatedAfter` and feed the last item's `updatedAt` back.
-   * @param {{ groupId: number, channelId?: number, phoneNumber?: string, keyword?: string, updatedAfter?: string, offset?: number, limit?: number }} params
+   * `GET /call-history`. For polling pass `updatedAfter` and feed the last item's `updatedAt` back
+   * (or use `iterateCallHistory`). `includeTracks: true` adds per-speaker recordings
+   * (`recordingAI.customer` / `.agent`, same for `recordingDirect`).
+   * @param {{ groupId: number, channelId?: number, phoneNumber?: string, keyword?: string, updatedAfter?: string, offset?: number, limit?: number, includeTracks?: boolean }} params
    */
   listCallHistory(params) {
-    return this.request('GET', '/call-history', { query: params });
+    const { includeTracks, ...rest } = params;
+    return this.request('GET', '/call-history', { query: { ...rest, includeTracks: includeTracks ? true : undefined } });
   }
 
-  /** `GET /call-history/{callHistoryId}?groupId=` */
-  getCallHistory(callHistoryId, groupId) {
-    return this.request('GET', `/call-history/${seg(callHistoryId)}`, { query: { groupId } });
+  /**
+   * `GET /call-history/{callHistoryId}?groupId=`. `includeTracks: true` adds per-speaker recordings.
+   * @param {string} callHistoryId @param {number} groupId @param {{ includeTracks?: boolean }} [opts]
+   */
+  getCallHistory(callHistoryId, groupId, opts = {}) {
+    return this.request('GET', `/call-history/${seg(callHistoryId)}`, {
+      query: { groupId, includeTracks: opts.includeTracks ? true : undefined },
+    });
+  }
+
+  /** @param {Pager} pager @param {string} path */
+  async *_pages(pager, path) {
+    for (let q = pager.nextQuery(); q; q = pager.nextQuery()) {
+      yield* pager.take(await this.request('GET', path, { query: q }));
+    }
+  }
+
+  /**
+   * Every call history record, fetching pages as you go: `for await (const call of kat.iterateCallHistory({ groupId }))`.
+   * Without `updatedAfter`: newest first, by offset. With `updatedAfter`: records changed after
+   * that time, oldest change first (the polling order); keep the last `updatedAt` for next time.
+   * @param {{ groupId: number, channelId?: number, phoneNumber?: string, keyword?: string, updatedAfter?: string, includeTracks?: boolean, pageSize?: number }} params
+   */
+  iterateCallHistory(params) {
+    const { pageSize = 100, includeTracks, ...query } = params;
+    const pager = new Pager('call_history', { ...query, includeTracks: includeTracks ? true : undefined }, pageSize);
+    return this._pages(pager, '/call-history');
+  }
+
+  /** The call's transcript as one list (see `callTranscript`). Empty when not recorded or not ready yet. */
+  async getCallTranscript(callHistoryId, groupId) {
+    return callTranscript(await this.getCallHistory(callHistoryId, groupId));
+  }
+
+  /** The call's summary text, or null (not recorded, or not ready yet). */
+  async getCallSummary(callHistoryId, groupId) {
+    return (await this.getCallHistory(callHistoryId, groupId))?.summary || null;
+  }
+
+  /**
+   * Download a call recording (WAV). Returns a Buffer, or writes `path` and returns it.
+   * `source`: 'ai' | 'direct' | 'auto' (AI, else human). `track`: 'mixed' | 'customer' | 'agent'
+   * (the AI on AI calls). Fetches the call for a fresh presigned URL; if that URL has expired
+   * when used (403) the call is fetched once more. Throws KatError code NO_RECORDING when the
+   * call has no such file. The API key is not sent to the storage URL.
+   * @param {string} callHistoryId @param {number} groupId
+   * @param {{ source?: 'auto'|'ai'|'direct', track?: 'mixed'|'customer'|'agent', path?: string }} [opts]
+   */
+  async downloadRecording(callHistoryId, groupId, opts = {}) {
+    const { source = 'auto', track = 'mixed', path } = opts;
+    for (let attempt = 0; ; attempt++) {
+      const call = await this.getCallHistory(callHistoryId, groupId, { includeTracks: track !== 'mixed' });
+      const rec = pickRecording(call, source, track);
+      if (!rec) throw new KatError(404, 'NO_RECORDING', `call ${callHistoryId} has no ${source}/${track} recording`);
+      const res = await this._send('GET', rec.url, {}, undefined, false);
+      const bytes = Buffer.from(await res.arrayBuffer());
+      if (res.ok) return writeOrReturn(bytes, path);
+      if (![400, 403].includes(res.status) || attempt >= 1) {
+        throw KatError.fromResponse(res.status, parseText(bytes.toString('utf8')));
+      }
+    }
   }
 
   // ---------------------------------------------------------------- agents
@@ -276,12 +493,45 @@ export class KatClient {
   }
 
   /**
-   * `GET /group/{groupId}/ai-outbound/calls?cursor=&limit=`. TODO: response shape undocumented; raw JSON.
+   * `GET /group/{groupId}/ai-outbound/calls?cursor=&limit=&status=` — newest first,
+   * `{ items, nextCursor, queuedCount }`. Pass `nextCursor` back as `cursor`. `limit` 1-100 (default 20).
+   * `status: 'QUEUED'` lists only calls waiting for a line. Media stream calls appear with `agentId` 0.
    * @param {number} groupId
-   * @param {{ cursor?: string, limit?: number }} [page]
+   * @param {{ cursor?: string, limit?: number, status?: string }} [page]
    */
   listAiOutboundCalls(groupId, page = {}) {
     return this.request('GET', `/group/${seg(groupId)}/ai-outbound/calls`, { query: page });
+  }
+
+  /**
+   * Every AI outbound call of the group, newest first, following `nextCursor`.
+   * @param {number} groupId @param {{ status?: string, pageSize?: number }} [opts]
+   */
+  iterateAiOutboundCalls(groupId, opts = {}) {
+    const { pageSize = 100, status } = opts;
+    return this._pages(new Pager('ai_outbound', { status }, pageSize), `/group/${seg(groupId)}/ai-outbound/calls`);
+  }
+
+  /**
+   * Status, summary and transcript of one AI outbound call: reads the call and, when it has a
+   * `callHistoryId`, that call's history. Returns `{ requestId, status, analysisStatus,
+   * callHistoryId, summary, transcript, call }`. `analysisStatus` PENDING means not ready yet;
+   * NOT_APPLICABLE means not recorded (no summary or transcript).
+   */
+  async getAiOutboundAnalysis(groupId, requestId) {
+    const outbound = (await this.getAiOutboundCall(groupId, requestId)) ?? {};
+    const historyId = outbound.callHistoryId ?? null;
+    const call =
+      historyId && outbound.analysisStatus !== 'NOT_APPLICABLE' ? await this.getCallHistory(historyId, groupId) : null;
+    return {
+      requestId: outbound.requestId ?? requestId,
+      status: outbound.status ?? null,
+      analysisStatus: outbound.analysisStatus ?? null,
+      callHistoryId: historyId,
+      summary: call?.summary || null,
+      transcript: call ? callTranscript(call) : [],
+      call,
+    };
   }
 
   /**
@@ -400,9 +650,45 @@ export class KatClient {
     return this.request('PUT', `/group/${seg(groupId)}/call-announcement`, { body });
   }
 
-  /** `DELETE /group/{groupId}/call-announcement/audio` */
-  async deleteCallAnnouncementAudio(groupId) {
-    await this.request('DELETE', `/group/${seg(groupId)}/call-announcement/audio`);
+  /**
+   * `DELETE /group/{groupId}/call-announcement/audio?direction=` — remove the uploaded audio; a direction
+   * using it goes back to the default text. `direction`: INBOUND | OUTBOUND | BOTH (omit = both).
+   * Returns the announcement settings.
+   * @param {number} groupId @param {{ direction?: 'INBOUND'|'OUTBOUND'|'BOTH' }} [opts]
+   */
+  deleteCallAnnouncementAudio(groupId, opts = {}) {
+    return this.request('DELETE', `/group/${seg(groupId)}/call-announcement/audio`, {
+      query: { direction: opts.direction },
+    });
+  }
+
+  /**
+   * `PUT /group/{groupId}/call-announcement/audio?direction=` (multipart field `file`) — upload or replace
+   * the audio played when a call starts. WAV (16-bit PCM or u-law) or MP3, up to 5 MB and 20 seconds; used
+   * right away for that direction. `direction`: INBOUND | OUTBOUND | BOTH (omit = both). `file`: Blob, bytes,
+   * a file path or `{ name, data, type? }`. Returns the settings. Reaches the phone system within ~5 minutes.
+   * @param {number} groupId @param {any} file @param {{ direction?: 'INBOUND'|'OUTBOUND'|'BOTH', filename?: string }} [opts]
+   */
+  async uploadCallAnnouncementAudio(groupId, file, opts = {}) {
+    const [blob, name] = await toBlob(file, 'announcement.wav');
+    const form = new FormData();
+    form.append('file', blob, opts.filename ?? name);
+    return this.request('PUT', `/group/${seg(groupId)}/call-announcement/audio`, {
+      query: { direction: opts.direction },
+      rawBody: form,
+    });
+  }
+
+  /**
+   * `GET /group/{groupId}/call-announcement/audio?direction=` — the audio that plays now (8 kHz 16-bit PCM WAV).
+   * `direction`: INBOUND | OUTBOUND (omit = the one that is on). Returns a Buffer, or writes `path` and returns it.
+   * @param {number} groupId @param {{ direction?: 'INBOUND'|'OUTBOUND', path?: string }} [opts]
+   */
+  async downloadCallAnnouncementAudio(groupId, opts = {}) {
+    const bytes = await this._requestBytes('GET', `/group/${seg(groupId)}/call-announcement/audio`, {
+      direction: opts.direction,
+    });
+    return writeOrReturn(bytes, opts.path);
   }
 
   // ------------------------------------------------------------ numbers
@@ -683,9 +969,21 @@ export class KatClient {
     return this.request('GET', `/message/kakao/send-result/${seg(chatId)}`, { query });
   }
 
-  /** `GET /message/kakao/messages` */
+  /**
+   * `GET /message/kakao/messages` — `{ total, items }`, newest first. Query: `groupId`, `resultStatus`
+   * (PENDING | SUCCESS | FAILED), `from` / `to` (ISO 8601), `offset`, `limit` (default 50, max 100).
+   */
   listKakaoMessages(query = {}) {
     return this.request('GET', '/message/kakao/messages', { query });
+  }
+
+  /**
+   * Every AlimTalk send record, newest first, by offset. Without `groupId` every group of the key.
+   * @param {{ groupId?: number, resultStatus?: 'PENDING'|'SUCCESS'|'FAILED', from?: string, to?: string, pageSize?: number }} [query]
+   */
+  iterateKakaoMessages(query = {}) {
+    const { pageSize = 100, groupId, resultStatus, from, to } = query;
+    return this._pages(new Pager('kakao', { groupId, resultStatus, from, to }, pageSize), '/message/kakao/messages');
   }
 
   // ------------------------------------------------------------ chat
@@ -698,6 +996,21 @@ export class KatClient {
   /** `POST /chat` */
   sendChat(body) {
     return this.request('POST', '/chat', { body });
+  }
+
+  /**
+   * `POST /chat/media/upload` — multipart field `files`, 1 to 3 images, 10 MB each (re-encoded as JPEG).
+   * Returns `{ urls }` (storage keys) for the chat message's `imageList`.
+   * @param {Array<any>} files Blob, bytes, file path or `{ name, data, type? }`
+   */
+  async uploadChatMedia(files) {
+    if (!files?.length || files.length > 3) throw new Error('upload 1 to 3 files');
+    const form = new FormData();
+    for (const [i, f] of files.entries()) {
+      const [blob, name] = await toBlob(f, `image${i + 1}.jpg`);
+      form.append('files', blob, name);
+    }
+    return this.request('POST', '/chat/media/upload', { rawBody: form });
   }
 
   /** `GET /chat-room` */
@@ -814,5 +1127,87 @@ export function constructWebhookEvent(rawBody, headers, secret, opts = {}) {
   if (!ok) throw new WebhookSignatureError();
   return JSON.parse(toBuffer(rawBody).toString('utf8'));
 }
+
+// -------------------------------------------------------------------- CALL_INCOMING answers
+
+/** How long KAT Cloud waits for the answer to a `CALL_INCOMING` webhook with `decide: true`. */
+export const INCOMING_CALL_TIMEOUT_MS = 5000;
+
+const positiveId = (value, name) => {
+  if (!Number.isInteger(value) || value <= 0) throw new Error(`${name} must be a positive integer`);
+  return value;
+};
+
+function withCommon(answer, { statusCallbackUrl, metadata } = {}) {
+  if (statusCallbackUrl !== undefined && statusCallbackUrl !== null) answer.statusCallbackUrl = statusCallbackUrl;
+  if (metadata !== undefined && metadata !== null) {
+    if (typeof metadata !== 'object' || Array.isArray(metadata)) throw new Error('metadata must be an object');
+    if (Buffer.byteLength(JSON.stringify(metadata)) > 4096) throw new Error('metadata must be at most 4 KB as JSON');
+    answer.metadata = metadata;
+  }
+  return answer;
+}
+
+/**
+ * Bodies to answer a `CALL_INCOMING` webhook whose `data.decide` is true. Reply with HTTP 2xx and one of
+ * these as JSON **within 5 seconds** (`INCOMING_CALL_TIMEOUT_MS`). A late, failed or malformed answer, or
+ * one that cannot be used right now, sends the call to the number's fallback mode; the caller hears ringing
+ * meanwhile and the webhook is not resent. With `decide` false the event is a notice only.
+ * Each builder checks what it can locally and throws; the server checks the rest.
+ */
+export const IncomingCallAnswer = Object.freeze({
+  /** An active inbound AI agent of this project (it need not be linked to the number). */
+  aiAgent(agentId) {
+    return { action: 'ai_agent', agentId: positiveId(agentId, 'agentId') };
+  },
+  /** The project's SIP trunk, or the given one. */
+  sip(trunkId) {
+    return trunkId === undefined || trunkId === null ? { action: 'sip' } : { action: 'sip', trunkId: positiveId(trunkId, 'trunkId') };
+  },
+  /**
+   * Your WebSocket (`wss://`, public). `codec` PCMU (default) or PCMA; `metadata` (≤ 4 KB JSON) arrives in the
+   * stream's `start` message. Needs the project's media stream feature.
+   * @param {string} streamUrl @param {{ codec?: 'PCMU'|'PCMA', statusCallbackUrl?: string, metadata?: Record<string, any> }} [opts]
+   */
+  stream(streamUrl, opts = {}) {
+    if (typeof streamUrl !== 'string' || !streamUrl.startsWith('wss://')) throw new Error('streamUrl must be a wss:// URL');
+    const answer = { action: 'stream', streamUrl };
+    if (opts.codec !== undefined) {
+      if (!['PCMU', 'PCMA'].includes(opts.codec)) throw new Error('codec must be "PCMU" or "PCMA"');
+      answer.codec = opts.codec;
+    }
+    return withCommon(answer, opts);
+  },
+  /**
+   * Ring numbers in order without answering. `targets`: up to 5 of `'01012345678'`, `['01012345678', 20]` or
+   * `{ number, timeoutSec }`; `timeoutSec` 5-60 (server default 30), at most 180 in total.
+   * @param {Array<string | [string, number] | { number: string, timeoutSec?: number }>} targets
+   * @param {{ statusCallbackUrl?: string, metadata?: Record<string, any> }} [opts]
+   */
+  forward(targets, opts = {}) {
+    if (!Array.isArray(targets) || targets.length === 0) throw new Error('targets must be a non-empty array');
+    if (targets.length > 5) throw new Error('at most 5 targets');
+    let total = 0;
+    const out = targets.map((t) => {
+      const item = typeof t === 'string' ? { number: t } : Array.isArray(t) ? { number: t[0], timeoutSec: t[1] } : { ...t };
+      if (typeof item.number !== 'string' || !item.number.trim()) throw new Error('each target needs a number');
+      if (item.timeoutSec === undefined) delete item.timeoutSec;
+      else if (!Number.isInteger(item.timeoutSec) || item.timeoutSec < 5 || item.timeoutSec > 60)
+        throw new Error('timeoutSec must be an integer 5-60');
+      total += item.timeoutSec ?? 30;
+      return item;
+    });
+    if (total > 180) throw new Error('timeoutSec adds up to at most 180');
+    return withCommon({ action: 'forward', targets: out }, opts);
+  },
+  /** People: the number's direct line, staff distribution or ARS (one must be set up). */
+  human() {
+    return { action: 'human' };
+  },
+  /** Hang up without answering. `{ busy: true }` sends a busy signal instead of a rejection. */
+  reject(opts = {}) {
+    return opts.busy ? { action: 'reject', reason: 'busy' } : { action: 'reject' };
+  },
+});
 
 export default KatClient;

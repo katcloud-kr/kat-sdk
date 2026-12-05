@@ -112,7 +112,7 @@ class RouteTests(unittest.TestCase):
                     self.assertTrue(t.last["headers"]["Idempotency-Key"])
                 if name == "list_chat_rooms":
                     self.assertEqual(t.last_query()["groupId"], "7")
-                if http == "DELETE":
+                if http == "DELETE" and name != "delete_call_announcement_audio":
                     self.assertIsNone(out)
                 else:
                     self.assertEqual(out, {"ok": True})

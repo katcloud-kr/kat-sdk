@@ -117,7 +117,7 @@ test('every 0.2.0 route', async () => {
     if (kind === 'q') assert.ok(call.url.split('?')[1].split('&').includes('page=2'), name);
     if (name === 'addNumber' || name === 'createMediaStreamCall') assert.ok(call.headers['Idempotency-Key'], name);
     if (name === 'listChatRooms') assert.ok(call.url.includes('groupId=7'), name);
-    if (http === 'DELETE') assert.equal(out, undefined, name);
+    if (http === 'DELETE' && name !== 'deleteCallAnnouncementAudio') assert.equal(out, undefined, name);
     else assert.deepEqual(out, { ok: true }, name);
   }
 });

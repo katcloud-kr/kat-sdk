@@ -8,6 +8,8 @@ kat login
 kat numbers list
 kat sms send --from 07012345678 --to 01098765432 --text "안녕하세요"
 kat calls list --group 1 --limit 5
+kat calls transcript <통화ID> --group 1          # 대화 내용
+kat calls recording <통화ID> --group 1 -o call.wav   # 녹음 받기 (--track customer|agent)
 ```
 
 - API 키: `kat login` 으로 저장하거나 환경 변수 `KATCLOUD_API_KEY`(또는 `KAT_API_KEY`)를 씁니다.

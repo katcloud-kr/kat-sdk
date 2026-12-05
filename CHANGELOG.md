@@ -1,0 +1,90 @@
+# 변경 내역
+
+Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 번호로 함께 나갑니다. 최신 버전이 위에 있습니다.
+
+## 0.13.0 (2026-12-05)
+
+- 통화 기록에 화자별 녹음(`include_tracks` / `includeTracks`): 손님·상담원 목소리를 따로 담은 파일 주소.
+- 대화 내용·요약 도우미: `get_call_transcript` / `getCallTranscript`, `get_call_summary` / `getCallSummary`, `call_transcript` / `callTranscript`, AI 발신 결과 `get_ai_outbound_analysis` / `getAiOutboundAnalysis`.
+- 녹음 내려받기 `download_recording` / `downloadRecording`: 섞인 녹음·손님·상담원 중 선택, 주소가 만료되면 다시 받아 옴.
+- 목록 전부 돌기: `iter_call_history`·`iter_ai_outbound_calls`·`iter_kakao_messages` (Node `iterate…`, Python `AsyncClient` 는 `async for`).
+- 통화 안내 음성 파일 올리기·내려받기, 지우기에 방향(`direction`) 지정. 지우기는 이제 바뀐 설정을 돌려줍니다.
+- 채팅 이미지 올리기 `upload_chat_media` / `uploadChatMedia`.
+- `CALL_INCOMING` 웹훅 응답 만들기 `IncomingCallAnswer` (5초 안에 답해야 함).
+- AI 발신 목록에 `status` 필터. CLI `kat calls transcript`, `kat calls recording`, `kat calls get --tracks`.
+
+## 0.12.2 (2026-12-05)
+
+- Claude 글 모델 기본값을 Haiku 5.5 로 바꿈(첫 동작이 약 11초에서 4~6초로). Opus 는 `model` 로 지정.
+- 고침: Google 음성 합성이 함수로 받은 토큰을 문장마다 새로 받던 문제. 5분 동안 다시 쓰고, 401 이면 새로 받아 한 번 더 시도.
+
+## 0.12.1 (2026-12-05)
+
+- 고침: `deepgram_agent` 가 끊어 달라는 말에 인사만 하고 끊지 않던 문제. 마지막 말을 한 뒤 실제로 끊습니다.
+- Deepgram 음성 합성에는 한국어 목소리가 없다는 안내 추가.
+
+## 0.12.0 (2026-12-05)
+
+- AI 가 키패드 번호를 누르는 `send_dtmf` 도구(`dtmf=True`), 상대가 누른 번호를 모델에 전달.
+- 전화 없이 시험하는 `FakePhone`, 예제 모음(`examples/`).
+
+## 0.11.0 (2026-12-05)
+
+- 음성 합성 부품 `deepgram_tts`, `google_tts`.
+- 고침: pipeline 에서 Gemini 글 모델로 도구를 쓰면 다음 요청이 실패하던 문제.
+
+## 0.10.0 (2026-12-05)
+
+- 음성 통화 기록(Python logging `katcloud.voice`, Node `logger`·`KATCLOUD_DEBUG`).
+- OpenTelemetry 추적(선택 설치).
+
+## 0.9.0 (2026-12-05)
+
+- pipeline 의 글 모델로 Claude(`anthropic_chat` / `anthropicChat`, 선택 설치).
+
+## 0.8.0 (2026-12-04)
+
+- `mcp_tools` / `mcpTools`: MCP 서버의 도구를 통화 중 도구로 씀.
+
+## 0.7.0 (2026-12-04)
+
+- 음성 인식·글 모델·음성 합성을 골라 조립하는 `pipeline`(부품 `openai_stt`, `deepgram_stt`, `openai_chat`, `openai_tts`, `elevenlabs_tts`).
+
+## 0.6.0 (2026-12-04)
+
+- 네 음성 모델 연결 모두에 내 함수 도구(`tools`), 끊기, 사람에게 넘기기.
+
+## 0.5.1 (2026-12-04)
+
+- OpenAI 연결에 끊기(`hang_up`)와 사람에게 넘기기(`transfer_call`) 도구.
+
+## 0.5.0 (2026-12-04)
+
+- 음성 모델 연결 Gemini Live, ElevenLabs, Deepgram.
+- Node 음성 기능 `@katcloud/sdk/voice`.
+
+## 0.4.0 (2026-12-04)
+
+- Python `katcloud.voice`: 미디어 스트림 WebSocket 서버, 통화 객체, G.711 변환, OpenAI Realtime 연결.
+
+## 0.3.0 (2026-12-04)
+
+- Python 비동기 클라이언트 `AsyncClient`.
+
+## 0.2.1 (2026-12-04)
+
+- 번호 추가·미디어 스트림 발신에 `Idempotency-Key` 헤더. 채팅방 목록이 `groupId` 를 받음.
+
+## 0.2.0 (2026-12-04)
+
+- 공개 API 경로를 거의 모두 메서드로(Python·Node 각 77개 추가).
+- 자동 재시도: 429 는 모든 요청, 네트워크 오류·502·503·504 는 조회만.
+
+## 0.1.1 (2026-12-04)
+
+- 기본 주소를 `https://api.katcloud.kr` 로. 환경 변수 `KAT_API_KEY` 도 읽음.
+- Node SDK 와 CLI 를 npm 에 올림.
+
+## 0.1.0 (2026-12-04)
+
+- 첫 공개: Python SDK, Node SDK, `kat` CLI, 예제.
