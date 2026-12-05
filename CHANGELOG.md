@@ -2,6 +2,10 @@
 
 Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 번호로 함께 나갑니다. 최신 버전이 위에 있습니다.
 
+## 다음 버전
+
+- Asterisk · FreeSWITCH 예제(`examples/pbx`): 내 교환기를 SIP 트렁크로 KAT 번호에 잇는 설정 파일과, 트렁크를 만들고 그 파일을 채워 주는 Python·Node 스크립트(`pbx_trunk.py` · `pbx-trunk.mjs`).
+
 ## 0.15.0 (2026-12-06)
 
 KAT Cloud 서버의 안내 후 넘기기(warm transfer) 기능이 있어야 동작합니다.
