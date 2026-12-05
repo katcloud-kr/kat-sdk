@@ -1,0 +1,16 @@
+<!--
+  conf/dialplan/public/kat.xml — KAT Cloud 번호로 걸려 온 전화를 내선으로 보냅니다.
+  external 프로필(기본 UDP·TCP 5080, TLS 5081)로 들어옵니다. 트렁크의 peerPort 를 그 포트로 맞춥니다.
+  __EXTENSION__ 은 울릴 내선(디렉터리 사용자)입니다.
+-->
+<include>
+  <extension name="kat-inbound">
+    <!-- 착신번호는 +8270… 꼴로 옵니다 (트렁크의 peerRequestUser 를 비웠을 때) -->
+    <condition field="destination_number" expression="^\+82\d+$">
+      <!-- TLS 로 받는 전화는 SRTP 로만 옵니다 -->
+      <action application="set" data="rtp_secure_media=optional"/>
+      <action application="set" data="absolute_codec_string=PCMU,PCMA"/>
+      <action application="bridge" data="user/__EXTENSION__@${domain_name}"/>
+    </condition>
+  </extension>
+</include>

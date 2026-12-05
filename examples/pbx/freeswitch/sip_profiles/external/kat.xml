@@ -1,0 +1,17 @@
+<!--
+  conf/sip_profiles/external/kat.xml — KAT Cloud SIP 트렁크 게이트웨이 (https://katcloud.kr/docs/sip)
+  __SIP_USERNAME__ · __SIP_PASSWORD__ 는 트렁크를 만들 때 받은 값입니다. examples/python/pbx_trunk.py · examples/node/pbx-trunk.mjs 가 채워 줍니다.
+  거는 전화는 TLS 5061 로 나갑니다. external 프로필에서 TLS 를 켜 둡니다(vars.xml 의 external_ssl_enable=true, 인증서는 conf/tls).
+-->
+<include>
+  <gateway name="kat">
+    <param name="realm" value="pbx.zerocall.kr"/>
+    <param name="proxy" value="pbx.zerocall.kr:5061;transport=tls"/>
+    <param name="username" value="__SIP_USERNAME__"/>
+    <param name="password" value="__SIP_PASSWORD__"/>
+    <!-- KAT Cloud 트렁크는 등록(REGISTER)을 쓰지 않습니다. 통화마다 digest 인증 -->
+    <param name="register" value="false"/>
+    <!-- 발신번호를 From 에 싣습니다. 이 프로젝트의 번호여야 그대로 나갑니다 -->
+    <param name="caller-id-in-from" value="true"/>
+  </gateway>
+</include>
