@@ -70,7 +70,7 @@ class AnthropicChatTests(unittest.TestCase):
         first = asyncio.run(collect(llm.stream(history, TOOLS)))
         self.assertEqual(first, [("text", "확인해 보겠습니다."), ("tool_calls", [{"id": "tu_1", "name": "check_order", "arguments": '{"id": "A1"}'}])])
         sent = client.seen[0]
-        self.assertEqual((sent["model"], sent["system"], sent["output_config"]), ("claude-opus-5-5", "가게 상담원입니다.", {"effort": "low"}))
+        self.assertEqual((sent["model"], sent["system"], sent["output_config"]), ("claude-haiku-5-5", "가게 상담원입니다.", {"effort": "low"}))
         self.assertEqual(sent["tools"], [{"name": "check_order", "description": "Look up an order.", "input_schema": TOOLS[0]["parameters"]}])
         self.assertEqual([m["role"] for m in sent["messages"]], ["user", "assistant", "user"])
 

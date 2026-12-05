@@ -57,7 +57,7 @@ def _to_anthropic(messages: List[Dict[str, Any]], kept: Dict[str, Any]) -> Tuple
 def anthropic_chat(
     *,
     api_key: Optional[str] = None,
-    model: str = "claude-opus-5-5",
+    model: str = "claude-haiku-5-5",
     max_tokens: int = 4096,
     effort: Optional[str] = "low",
     options: Optional[Dict[str, Any]] = None,
@@ -65,7 +65,9 @@ def anthropic_chat(
 ) -> _Llm:
     """Claude as the text model, through the official ``anthropic`` package.
 
-    Install it with ``pip install "katcloud[anthropic]"``. Without ``api_key`` the
+    Install it with ``pip install "katcloud[anthropic]"``. The default model is
+    ``claude-haiku-5-5``: on calls it answers in about 4-6 s where Opus 5.5 took
+    about 11 s; pass ``model="claude-opus-5-5"`` for Opus. Without ``api_key`` the
     package reads ``ANTHROPIC_API_KEY``. ``effort`` (``low`` by default, which
     answers soonest) sets how much the model thinks before it speaks; pass ``None``
     for a model that has no such setting. ``options`` is merged into the request,

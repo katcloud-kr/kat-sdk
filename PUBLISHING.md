@@ -87,6 +87,12 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - 코드: `katcloud/_voice_trace.py`, `node/voice-trace.js`. 도구 기록은 Toolbox 에 있어서 네 음성 모델 연결과 pipeline 모두에 적용된다. 차례 span·첫 응답 시간은 pipeline 만.
 - 시험: 가짜 부품으로 로그·span 구조 확인(Python 은 OpenTelemetry 있을 때와 없을 때, Node 는 임시 폴더에 OpenTelemetry 를 깔아 확인). CI 는 Python 만 opentelemetry-sdk 를 깔아 span 까지 본다.
 
+## 0.12.2 (2026-12-05) 메모
+
+- `anthropic_chat` / `anthropicChat` 기본 모델을 `claude-haiku-5-5` 로 바꿨다. 전화에서 상대 말이 끝난 뒤 첫 동작까지 Opus 5.5 는 약 11초, Haiku 5.5 는 약 4~6초였다. Opus 를 쓰려면 `model="claude-opus-5-5"`. `effort` 기본 `low`·`max_tokens` 4096 은 그대로(Haiku 5.5 도 `effort` low~max 를 받는다).
+- 고침: `google_tts` / `googleTts` 에서 `access_token` 이 함수면 문장마다 불렀고, Python 은 일반 함수를 이벤트 루프에서 바로 불러 토큰을 받는 동안 통화 전체가 멈췄다(gcloud 로 3~5초). 이제 Python 일반 함수는 `run_in_executor` 로 부르고, 두 언어 모두 함수가 돌려준 토큰을 5분 동안 다시 쓴다. 5분이 지나면 다음 문장에서 새로 받고, 401 이면 바로 새로 받아 그 요청을 한 번 더 보낸다. 문자열 토큰은 그대로 쓰고 401 이면 다시 시도하지 않는다.
+- 시험: 가짜 서버로 토큰 재사용·401 뒤 새 토큰·5분 뒤 새 토큰·새 토큰도 401 이면 오류·문자열 토큰(Python·Node), Python 일반 함수가 이벤트 루프 스레드 밖에서 불리는지. 실제 Google TTS 호출은 하지 않았다.
+
 ## 0.12.1 (2026-12-05) 메모
 
 - 고침: `deepgram_agent`(Node `deepgramAgent`)에서 "끊어 주세요" 하면 모델(기본 think `gpt-4o-mini`)이 "Goodbye!" 만 말하고 `hang_up` 을 부르지 않아 통화가 끝나지 않았다(실제 Deepgram 으로 두 번 재현). 글 모델은 말과 도구 호출을 한 차례에 같이 잘 안 한다.

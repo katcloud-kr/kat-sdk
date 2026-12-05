@@ -138,8 +138,8 @@ await new MediaStreamServer(handler, { port: 8765 }).start();
 - `onEvent(call, event)` 로 `transcript`(들은 말), `dtmf`(상대가 누른 키, `digit`), `speech`(한 말), `tool_call`, `error` 를 받습니다.
 - `dtmf: true` 와 상대가 누른 키는 위 "키패드 번호 누르기" 와 같습니다.
 - Gemini 글 모델: `openaiChat({ apiKey: GEMINI_KEY, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-flash-lite-latest' })`. 도구 호출에 붙는 Gemini 서명은 SDK 가 그대로 돌려줍니다.
-- 음성 합성: `openaiTts`, `elevenlabsTts`, `deepgramTts`(Deepgram Aura, `model` 로 목소리·언어), `googleTts`(Google Cloud, 기본 `ko-KR`). `googleTts` 는 `apiKey` 또는 `accessToken`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다.
-- `anthropicChat()`: 글 모델로 Claude 를 씁니다. 이 부품만 Anthropic 공식 패키지가 필요합니다: `npm install @anthropic-ai/sdk`. 키는 `apiKey` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-opus-5-5`, `effort`(기본 `'low'`)로 답하기 전에 생각하는 정도를 정합니다.
+- 음성 합성: `openaiTts`, `elevenlabsTts`, `deepgramTts`(Deepgram Aura, `model` 로 목소리·언어), `googleTts`(Google Cloud, 기본 `ko-KR`). `googleTts` 는 `apiKey` 또는 `accessToken`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다. 함수가 돌려준 토큰은 5분 동안 다시 쓰고, 그 뒤나 401 을 받으면 새로 받아 한 번 더 시도합니다.
+- `anthropicChat()`: 글 모델로 Claude 를 씁니다. 이 부품만 Anthropic 공식 패키지가 필요합니다: `npm install @anthropic-ai/sdk`. 키는 `apiKey` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-haiku-5-5`, `effort`(기본 `'low'`)로 답하기 전에 생각하는 정도를 정합니다. 전화에서 상대 말이 끝난 뒤 첫 동작까지 Opus 5.5 는 약 11초, Haiku 5.5 는 약 4~6초여서 Haiku 가 기본입니다. Opus 를 쓰려면 `model: 'claude-opus-5-5'` 를 넘깁니다.
 
 ### 전화 없이 시험하기
 
