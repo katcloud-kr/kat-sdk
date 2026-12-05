@@ -2,7 +2,7 @@
 
 Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 번호로 함께 나갑니다. 최신 버전이 위에 있습니다.
 
-## 0.15.0 (2026-12-05)
+## 0.15.0 (2026-12-06)
 
 KAT Cloud 서버의 안내 후 넘기기(warm transfer) 기능이 있어야 동작합니다.
 
@@ -11,6 +11,8 @@ KAT Cloud 서버의 안내 후 넘기기(warm transfer) 기능이 있어야 동�
 - 조립형 `pipeline(warm_transfer=True)` / `pipeline({ warmTransfer: true })`: 모델이 쓴 요약을 직원에게 읽어 준 뒤 연결. 직원이 먼저 끊으면 모델에게 돌아옴.
 - `call.audio()`·`call.pcm16()` 은 손님 소리만 줍니다(안내 중 직원 소리 제외).
 - `FakePhone.answer_transfer()` / `answerTransfer()`, `bridged()`, 직원 목소리 보내기(`track="agent"`).
+- LiveKit 예제: KAT 트렁크를 만들 때 허용 IP 를 넣지 않아 실패하던 문제를 고쳤습니다. LiveKit Cloud SIP 고정 IP 대역을 기본으로 넣고 `KAT_ALLOWED_CIDRS` 로 바꿀 수 있습니다. 실제 LiveKit Cloud 프로젝트로 받는 전화·거는 전화를 시험했습니다.
+- Typecast 음성 합성을 실제 키로 시험했습니다(Python·Node, PCMU·PCMA).
 
 ## 0.14.0 (2026-12-05)
 
