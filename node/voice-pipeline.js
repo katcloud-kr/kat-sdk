@@ -301,6 +301,8 @@ export function deepgramTts(opts) {
   };
 }
 
+const GOOGLE_TOKEN_REUSE_MS = 5 * 60 * 1000; // a token from accessToken() is reused this long
+
 /**
  * Text-to-speech with Google Cloud Text-to-Speech, in the call's G.711 codec at 8 kHz.
  * Give either `apiKey` (a Google Cloud API key allowed to use the Text-to-Speech API) or `accessToken`: an
@@ -309,6 +311,8 @@ export function deepgramTts(opts) {
  * `voice` is a voice name such
  * as 'ko-KR-Chirp3-HD-Aoede' (the language's default voice when left out). `options` is merged into the
  * request ({ audioConfig: { speakingRate: 1.1 } }). Each sentence comes back whole.
+ * A token from the function is reused for five minutes, then fetched again; after a 401 it is fetched
+ * again at once and the sentence retried once.
  * @param {{ apiKey?: string, accessToken?: string | (() => string | Promise<string>), project?: string,
  *   language?: string, voice?: string, options?: object, url?: string }} opts
  */
@@ -316,11 +320,20 @@ export function googleTts(opts) {
   const { apiKey, language = 'ko-KR', voice, options } = opts;
   const url = opts.url ?? 'https://texttospeech.googleapis.com/v1/text:synthesize';
   if (!apiKey && opts.accessToken == null) throw new TypeError('googleTts needs apiKey or accessToken');
-  const auth = async () => {
+  const fromFunction = typeof opts.accessToken === 'function';
+  const cached = { token: null, at: 0 };
+  const tokenFor = async (fresh) => {
+    if (!fromFunction) return String(opts.accessToken);
+    if (!fresh && cached.token != null && Date.now() - cached.at < GOOGLE_TOKEN_REUSE_MS) return cached.token;
+    const token = String(await opts.accessToken());
+    cached.token = token;
+    cached.at = Date.now();
+    return token;
+  };
+  const auth = async (fresh) => {
     const headers = opts.project ? { 'x-goog-user-project': opts.project } : {};
     if (opts.accessToken == null) return { ...headers, 'X-Goog-Api-Key': apiKey };
-    const token = typeof opts.accessToken === 'function' ? await opts.accessToken() : opts.accessToken;
-    return { ...headers, Authorization: `Bearer ${token}` };
+    return { ...headers, Authorization: `Bearer ${await tokenFor(fresh)}` };
   };
   return {
     async *stream(text, call, signal) {
@@ -330,8 +343,17 @@ export function googleTts(opts) {
         audioConfig: { audioEncoding: call.codec === 'PCMA' ? 'ALAW' : 'MULAW', sampleRateHertz: 8000 },
       };
       merge(body, options ?? {});
-      const chunks = [];
-      for await (const chunk of postStream(url, await auth(), body, signal)) chunks.push(chunk);
+      let chunks = [];
+      for (let fresh = false; ; fresh = true) {
+        try {
+          for await (const chunk of postStream(url, await auth(fresh), body, signal)) chunks.push(chunk);
+          break;
+        } catch (err) {
+          // an expired token: fetch a new one and try once more
+          if (!(err instanceof VoiceServiceError) || err.status !== 401 || fresh || !fromFunction) throw err;
+          chunks = [];
+        }
+      }
       let content;
       try {
         content = JSON.parse(Buffer.concat(chunks).toString('utf8')).audioContent ?? '';

@@ -261,6 +261,7 @@ export declare function openaiChat(opts: {
 
 /**
  * Claude, through the official `@anthropic-ai/sdk` package (install it next to this one).
+ * The model is 'claude-haiku-5-5' unless set (faster on calls than Opus; pass 'claude-opus-5-5' for Opus).
  * Without `apiKey` it reads ANTHROPIC_API_KEY. `effort` is 'low' unless set; null leaves it out.
  */
 export declare function anthropicChat(opts?: {
@@ -280,7 +281,10 @@ export declare function deepgramTts(opts: {
   baseUrl?: string;
 }): TextToSpeech;
 
-/** Google Cloud Text-to-Speech in the call's codec; `voice` such as 'ko-KR-Chirp3-HD-Aoede'. */
+/**
+ * Google Cloud Text-to-Speech in the call's codec; `voice` such as 'ko-KR-Chirp3-HD-Aoede'.
+ * A token from an `accessToken` function is reused for five minutes and fetched again after a 401.
+ */
 export declare function googleTts(opts: {
   apiKey?: string;
   accessToken?: string | (() => string | Promise<string>);
