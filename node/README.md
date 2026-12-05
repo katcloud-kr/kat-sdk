@@ -140,7 +140,38 @@ await new MediaStreamServer(handler, { port: 8765 }).start();
 - `dtmf: true` 와 상대가 누른 키는 위 "키패드 번호 누르기" 와 같습니다.
 - Gemini 글 모델: `openaiChat({ apiKey: GEMINI_KEY, baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-flash-lite-latest' })`. 도구 호출에 붙는 Gemini 서명은 SDK 가 그대로 돌려줍니다.
 - 음성 합성: `openaiTts`, `elevenlabsTts`, `deepgramTts`(Deepgram Aura, `model` 로 목소리·언어), `googleTts`(Google Cloud, 기본 `ko-KR`). `googleTts` 는 `apiKey` 또는 `accessToken`(토큰이나 토큰을 돌려주는 함수, 사용자 계정이면 `project` 도)을 받습니다. 함수가 돌려준 토큰은 5분 동안 다시 쓰고, 그 뒤나 401 을 받으면 새로 받아 한 번 더 시도합니다.
+- `typecastTts`: Typecast(한국어 목소리가 많은 음성 합성). 아래처럼 씁니다.
 - `anthropicChat()`: 글 모델로 Claude 를 씁니다. 이 부품만 Anthropic 공식 패키지가 필요합니다: `npm install @anthropic-ai/sdk`. 키는 `apiKey` 또는 환경 변수 `ANTHROPIC_API_KEY`, 기본 모델은 `claude-haiku-5-5`, `effort`(기본 `'low'`)로 답하기 전에 생각하는 정도를 정합니다. 전화에서 상대 말이 끝난 뒤 첫 동작까지 Opus 5.5 는 약 11초, Haiku 5.5 는 약 4~6초여서 Haiku 가 기본입니다. Opus 를 쓰려면 `model: 'claude-opus-5-5'` 를 넘깁니다.
+
+#### Typecast 음성 합성
+
+```js
+import { typecastTts } from '@katcloud/sdk/voice';
+
+const tts = typecastTts({
+  apiKey: process.env.TYPECAST_API_KEY,
+  voiceId: 'tc_...',                                   // Typecast 목소리 ID
+  language: 'kor',                                     // ISO 639-3, 빼면 자동 판별
+  prompt: { emotion_type: 'preset', emotion_preset: 'happy', emotion_intensity: 1 },
+  output: { audio_tempo: 1.1, audio_pitch: 0 },
+});
+```
+
+- Typecast 의 스트리밍 주소(`/v1/text-to-speech/stream`)로 받아, 오는 대로 8 kHz 로 바꿔 통화 코덱(PCMU·PCMA)으로 보냅니다. 별도 패키지는 필요 없습니다.
+- `model` 기본값은 `'ssfm-v30'` 입니다(`'ssfm-v31'`, `'ssfm-v21'` 도 됨). 목소리 ID 는 Typecast 콘솔이나 Typecast 의 목소리 목록 API 에서 찾습니다. 모델마다 쓸 수 있는 목소리·감정이 다릅니다.
+- `prompt` 는 `{ emotion_type: 'smart' }`(앞뒤 문장으로 감정 추정)나 `{ emotion_type: 'preset', emotion_preset }` 입니다. `output` 의 `audio_format` 은 늘 `wav` 로 보냅니다. `options` 로 요청 본문에 칸을 더할 수 있습니다.
+- 실제 Typecast 키로는 시험하지 않았습니다(Typecast 공개 API 문서와 가짜 서버로 확인). 잘 안 되면 이슈로 알려 주세요.
+
+### LiveKit 에 잇기
+
+LiveKit Agents 로 만든 에이전트에 KAT Cloud 070 번호를 SIP 트렁크로 이을 수 있습니다. `examples/node/livekit-sip.mjs` 가 양쪽 설정을 만듭니다(`npm install livekit-server-sdk @livekit/protocol`, SDK 자체에는 의존성이 늘지 않습니다).
+
+- 받는 전화(`inbound <groupId> <070번호>`): LiveKit 에 수신 트렁크(번호 `+8270…`, 아이디·비밀번호 인증)와 디스패치 규칙(통화마다 방 하나, `LIVEKIT_AGENT_NAME` 이 있으면 그 에이전트 배정)을 만들고, KAT 프로젝트 SIP 트렁크의 상대 SIP 서버를 LiveKit SIP 주소(`LIVEKIT_SIP_HOST`, 프로젝트 설정의 SIP URI 에서 `sip:` 를 뺀 값)로 정한 뒤 번호의 받는 곳을 `SIP` 로 바꿉니다.
+- 거는 전화(`outbound <groupId> <070번호>`): KAT 트렁크 계정으로 LiveKit 발신 트렁크(주소 `pbx.zerocall.kr`, TLS)를 만듭니다. 트렁크가 이미 있으면 비밀번호를 다시 받아야 하므로 `--reissue` 를 붙입니다(옛 비밀번호는 바로 무효).
+- 걸기(`call <발신 트렁크 ID> <받는 번호>`): 에이전트를 새 방에 배정하고, LiveKit 이 그 방으로 전화를 겁니다.
+- 방화벽·주소는 KAT Cloud 문서(콘솔 사용법의 SIP 트렁크 연결)를 따릅니다: SIP 신호는 `pbx.zerocall.kr`(TLS 5061), 음성은 문서의 미디어 IP 와 UDP 10000–40000.
+- 확인한 것: KAT 쪽 트렁크·받는 곳 API 와 값(공개 문서), LiveKit 쪽 API 이름(LiveKit 문서와 공개 SDK 소스). 확인하지 못한 것: LiveKit 이 KAT 의 전화를 받을 전송·포트(예제 기본 TCP 5060, `KAT_PEER_TRANSPORT`·`KAT_PEER_PORT` 로 바꿈)와 음성 암호화(SRTP) 필요 여부. 실제 LiveKit 프로젝트로 건 시험은 하지 않았습니다.
+- 번호별 받는 곳 저장이 아직 열리지 않은 계정이면 예제가 안내를 찍습니다. 콘솔 전화번호 › 번호 상세 › 받는 곳에서 「SIP 트렁크」를 고르거나, 트렁크의 `inboundEnabled` 를 켜면 받는 곳을 정하지 않은 번호가 모두 이 트렁크로 갑니다.
 
 ### 안내 후 넘기기 (warm transfer)
 
@@ -226,6 +257,7 @@ await server.close();
 - `echo.test.mjs`: 위 처리기를 `FakePhone` 으로 시험(`node --test examples/node/echo.test.mjs`)
 - `realtime-agent.mjs`: OpenAI Realtime 상담원 + 주문 조회 도구 + 사람에게 넘기기
 - `pipeline-agent.mjs`: OpenAI 음성 인식·글 모델·음성 합성 조립, 키패드 번호 누르기
+- `livekit-sip.mjs`: KAT Cloud 번호를 LiveKit Agents 에 SIP 로 잇기(위 "LiveKit 에 잇기")
 
 ### 통화 기록과 추적
 

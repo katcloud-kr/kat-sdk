@@ -322,6 +322,24 @@ export declare function googleTts(opts: {
   url?: string;
 }): TextToSpeech;
 
+/**
+ * Typecast, streamed (32 kHz WAV) and converted to the call's codec. `voiceId` such as 'tc_...';
+ * `language` is ISO 639-3 ('kor'); `prompt` sets the emotion, `output` pitch, tempo or loudness.
+ */
+export declare function typecastTts(opts: {
+  apiKey: string;
+  voiceId: string;
+  model?: 'ssfm-v30' | 'ssfm-v31' | 'ssfm-v21' | (string & {});
+  language?: string;
+  prompt?:
+    | { emotion_type: 'smart'; previous_text?: string; next_text?: string }
+    | { emotion_type: 'preset'; emotion_preset?: string; emotion_intensity?: number }
+    | { emotion_preset?: string; emotion_intensity?: number };
+  output?: { audio_pitch?: number; audio_tempo?: number; target_lufs?: number | null; [key: string]: any };
+  options?: Record<string, any>;
+  url?: string;
+}): TextToSpeech;
+
 export declare function openaiTts(opts: {
   apiKey: string;
   model?: string;

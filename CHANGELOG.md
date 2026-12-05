@@ -2,7 +2,7 @@
 
 Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 번호로 함께 나갑니다. 최신 버전이 위에 있습니다.
 
-## 0.14.0 (2026-12-05)
+## 0.15.0 (2026-12-05)
 
 KAT Cloud 서버의 안내 후 넘기기(warm transfer) 기능이 있어야 동작합니다.
 
@@ -11,6 +11,12 @@ KAT Cloud 서버의 안내 후 넘기기(warm transfer) 기능이 있어야 동�
 - 조립형 `pipeline(warm_transfer=True)` / `pipeline({ warmTransfer: true })`: 모델이 쓴 요약을 직원에게 읽어 준 뒤 연결. 직원이 먼저 끊으면 모델에게 돌아옴.
 - `call.audio()`·`call.pcm16()` 은 손님 소리만 줍니다(안내 중 직원 소리 제외).
 - `FakePhone.answer_transfer()` / `answerTransfer()`, `bridged()`, 직원 목소리 보내기(`track="agent"`).
+
+## 0.14.0 (2026-12-05)
+
+- 음성 합성 부품 `typecast_tts` / `typecastTts`: Typecast(한국어 목소리) 스트리밍 음성을 받는 대로 통화 코덱(G.711 8 kHz)으로 바꿔 보냅니다. 감정(`prompt`)·높낮이·빠르기(`output`) 지정.
+- LiveKit 예제: KAT Cloud 번호를 SIP 트렁크로 LiveKit Agents 앱에 잇는 Python·Node 스크립트(받는 전화·거는 전화).
+- Homebrew 로 CLI 설치: `brew install katcloud-kr/tap/kat`.
 
 ## 0.13.0 (2026-12-05)
 

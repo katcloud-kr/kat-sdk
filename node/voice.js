@@ -1483,6 +1483,7 @@ export {
   openaiStt,
   openaiTts,
   pipeline,
+  typecastTts,
 } from './voice-pipeline.js';
 export { McpError, mcpTools } from './voice-mcp.js';
 export { anthropicChat } from './voice-anthropic.js';
