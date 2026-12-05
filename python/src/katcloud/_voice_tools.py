@@ -53,12 +53,33 @@ ACTION_SPECS = {
 }
 
 
-def last_words(arguments: Any) -> str:
+# transfer_call for a warm transfer: the model also writes what the staff member hears before the caller is put through.
+WARM_TRANSFER_SPEC = {
+    "name": "transfer_call",
+    "description": ACTION_SPECS["transfer_call"]["description"],
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "message": ACTION_SPECS["transfer_call"]["parameters"]["properties"]["message"],
+            "summary": {
+                "type": "string",
+                "description": (
+                    "A short briefing for the staff member, spoken only to them before the caller is connected: "
+                    "who is calling and what they need, in one or two sentences, in the caller's language."
+                ),
+            },
+        },
+        "required": ["message", "summary"],
+    },
+}
+
+
+def last_words(arguments: Any, key: str = "message") -> str:
     """The ``message`` argument of a hang_up / transfer_call call ("" when there is none)."""
     try:
         if isinstance(arguments, str):
             arguments = json.loads(arguments) if arguments.strip() else {}
-        return str((arguments or {}).get("message") or "").strip()
+        return str((arguments or {}).get(key) or "").strip()
     except (ValueError, AttributeError):
         return ""
 
@@ -79,6 +100,16 @@ DTMF = {
 DTMF_MAX = 20
 DTMF_PAUSE_SECONDS = 0.5
 TRANSFER_FAILED = "(System: the transfer failed, nobody answered. Tell the caller.)"
+WARM_AGENT_HANGUP = "(System: the staff member hung up before the caller was connected. Tell the caller.)"
+WARM_TRANSFER_FAILED = "(System: the transfer failed, the caller was not connected. Tell the caller.)"
+
+
+def transfer_failed_note(event: Any) -> str:
+    """What the model is told after a ``transfer.failed`` event."""
+    info = (getattr(event, "data", None) or {}).get("transfer") or {}
+    if info.get("mode") != "warm":
+        return TRANSFER_FAILED
+    return WARM_AGENT_HANGUP if info.get("reason") == "AGENT_HANGUP" else WARM_TRANSFER_FAILED
 
 
 def key_pressed(digit: Any) -> str:
@@ -191,7 +222,15 @@ class Toolbox:
     """The tools of one call: runs them and carries out hang-up / transfer once the model's words have played."""
 
     def __init__(
-        self, call: Any, tools: Any, hangup: bool, transfer_to: Any, quiet_seconds: float = 8.0, dtmf: bool = False
+        self,
+        call: Any,
+        tools: Any,
+        hangup: bool,
+        transfer_to: Any,
+        quiet_seconds: float = 8.0,
+        dtmf: bool = False,
+        warm: bool = False,
+        bridge_timeout: Optional[int] = None,
     ) -> None:
         self.call = call
         self.trace = trace_of(call)
@@ -212,6 +251,10 @@ class Toolbox:
         self._settle: Optional["asyncio.Future[Any]"] = None
         self._jobs: "set[asyncio.Future[Any]]" = set()
         self.dtmf_pause = DTMF_PAUSE_SECONDS
+        # warm transfer (pipeline only): the model's briefing for the staff member, spoken before bridging
+        self.warm = bool(warm)
+        self.bridge_timeout = bridge_timeout
+        self.summary = ""
 
     @property
     def specs(self) -> List[Dict[str, Any]]:
@@ -223,7 +266,10 @@ class Toolbox:
     @property
     def spoken_specs(self) -> List[Dict[str, Any]]:
         """Like :attr:`specs`, but the built-in hang_up / transfer_call take the last words as ``message``."""
-        return [dict(ACTION_SPECS[s["name"]]) if self.is_action(s["name"]) else s for s in self.specs]
+        def spoken(name: str) -> Dict[str, Any]:
+            return dict(WARM_TRANSFER_SPEC if self.warm and name == "transfer_call" else ACTION_SPECS[name])
+
+        return [spoken(s["name"]) if self.is_action(s["name"]) else s for s in self.specs]
 
     def knows(self, name: Any) -> bool:
         return name in self.tools or name in self.actions or (self.dtmf and name == "send_dtmf")
@@ -239,6 +285,8 @@ class Toolbox:
         """Run one tool and return its result as text. Errors come back as text too, for the model to read."""
         if self.is_action(name):
             self.pending = name
+            if name == "transfer_call":
+                self.summary = last_words(arguments, "summary") if self.warm else ""
             self.trace.event(name + " requested")
             if self._settle is None:
                 self._settle = asyncio.ensure_future(self._wait_quiet())
@@ -314,7 +362,11 @@ class Toolbox:
             self._settle = None
 
     async def phone_event(self, event: Any) -> Optional[str]:
-        """Handle a non-audio event from the phone. Returns "end" to finish the call, "transfer_failed", "dtmf" or None."""
+        """Handle a non-audio event from the phone.
+
+        Returns "end" to finish the call, "transfer_failed", "dtmf", "briefing" (a warm transfer was answered:
+        speak :attr:`summary`, then :meth:`briefed`) or None.
+        """
         if event.type == "stop":
             return "end"
         if event.type == "dtmf" and event.digit:
@@ -324,12 +376,27 @@ class Toolbox:
             self.trace.event("hanging up")
             return "end"  # the handler returns, which hangs up
         if event.type == "mark" and event.name == MARK_PREFIX + "transfer_call":
-            self.trace.event("transferring", numbers=len(self.transfer_to))
-            await self.call.transfer(*self.transfer_to, on_fail="resume")
+            warm = self.warm and bool(self.summary)  # nothing to tell the staff member: a direct transfer
+            self.trace.event("transferring", numbers=len(self.transfer_to), warm=warm)
+            if warm:
+                await self.call.transfer(*self.transfer_to, on_fail="resume", warm=True, bridge_timeout=self.bridge_timeout)
+            else:
+                await self.call.transfer(*self.transfer_to, on_fail="resume")
+        elif event.type == "transfer.answered" and self.warm and (event.data.get("transfer") or {}).get("mode") == "warm":
+            self.trace.event("briefing the staff member")
+            return "briefing"
+        elif event.type == "mark" and event.name == MARK_PREFIX + "bridge":
+            if self.call.briefing:  # not after the staff member hung up in the meantime
+                self.trace.event("bridging")
+                await self.call.bridge_transfer()
         elif event.type == "transfer.failed":
             self.trace.event("transfer failed", 30)
             return "transfer_failed"
         return None
+
+    async def briefed(self) -> None:
+        """The briefing has been sent: connect the caller once it has played."""
+        await self.call.mark(MARK_PREFIX + "bridge")
 
     def close(self) -> None:
         for job in list(self._jobs):

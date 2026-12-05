@@ -229,9 +229,13 @@ class StreamEvent:
     """One message from KAT Cloud during a call.
 
     ``type`` is ``media``, ``dtmf``, ``mark``, ``transfer.ringing``,
-    ``transfer.answered``, ``transfer.failed`` or ``stop``. ``audio`` holds the
-    caller's audio for ``media`` (raw G.711 in the call's codec), ``digit`` the
-    key for ``dtmf``, ``name`` the mark name. ``data`` is the full message.
+    ``transfer.answered``, ``transfer.bridged``, ``transfer.failed`` or ``stop``. ``audio`` holds the
+    audio for ``media`` (raw G.711 in the call's codec), ``digit`` the key for
+    ``dtmf``, ``name`` the mark name. ``data`` is the full message.
+
+    ``track`` says whose audio a ``media`` event carries: ``"inbound"`` (the
+    caller) or ``"agent"`` (the staff member, while you brief them during a
+    warm transfer).
     """
 
     __slots__ = ("type", "data", "payload")
@@ -252,6 +256,13 @@ class StreamEvent:
     @property
     def name(self) -> Optional[str]:
         return (self.data.get("mark") or {}).get("name")
+
+    @property
+    def track(self) -> Optional[str]:
+        """``"inbound"`` (caller) or ``"agent"`` (staff during a warm transfer) for ``media``; None otherwise."""
+        if self.type != "media":
+            return None
+        return (self.data.get("media") or {}).get("track") or "inbound"
 
     def __repr__(self) -> str:
         return "StreamEvent(%r)" % self.type
@@ -279,6 +290,13 @@ class Call:
         encoding = (start.get("mediaFormat") or {}).get("encoding") or "audio/x-mulaw"
         self.codec: str = "PCMA" if "alaw" in encoding else "PCMU"
         self.ended = False
+        # True while a warm transfer is in its briefing phase: from ``transfer.answered`` (mode warm) until the
+        # call is bridged (``transfer.bridged`` / ``stop``) or comes back (``transfer.failed``). Audio you send
+        # then reaches only the staff member.
+        self.briefing = False
+        # How the last transfer went: None, "answered" (direct), "briefing" (warm, staff answered),
+        # "bridged:request" / "bridged:timeout" (warm, caller connected) or "failed:<reason>".
+        self.transfer_result: Optional[str] = None
 
     @property
     def is_test(self) -> bool:
@@ -288,11 +306,28 @@ class Call:
     # ---- receiving
 
     def _push(self, event: Any) -> None:
+        if isinstance(event, StreamEvent) and (event.type.startswith("transfer.") or event.type == "stop"):
+            self._transfer_event(event)
         if isinstance(event, StreamEvent) and event.type == "media":
             if self._pending_media >= 500:  # 10 s behind: drop instead of growing
                 return
             self._pending_media += 1
         self._queue.put_nowait(event)
+
+    def _transfer_event(self, event: StreamEvent) -> None:
+        info = event.data.get("transfer") or {}
+        if event.type == "transfer.answered":
+            self.briefing = info.get("mode") == "warm"
+            self.transfer_result = "briefing" if self.briefing else "answered"
+        elif event.type == "transfer.bridged":
+            self.briefing = False
+            self.transfer_result = "bridged:%s" % (info.get("reason") or "request")
+            trace_of(self).event("transfer bridged", reason=info.get("reason"))
+        elif event.type == "transfer.failed":
+            self.briefing = False
+            self.transfer_result = "failed:%s" % (info.get("reason") or "UNKNOWN")
+        elif event.type == "stop":
+            self.briefing = False
 
     def __aiter__(self) -> AsyncIterator[StreamEvent]:
         return self._events()
@@ -308,9 +343,13 @@ class Call:
             yield event
 
     async def audio(self) -> AsyncIterator[bytes]:
-        """Just the caller's audio chunks (raw G.711, 160 bytes per 20 ms)."""
+        """Just the caller's audio chunks (raw G.711, 160 bytes per 20 ms).
+
+        The staff member's audio during a warm transfer (``track == "agent"``)
+        is left out; iterate the call itself to receive it.
+        """
         async for event in self:
-            if event.type == "media":
+            if event.type == "media" and event.track != "agent":
                 yield event.audio
 
     async def pcm16(self) -> AsyncIterator[bytes]:
@@ -360,20 +399,63 @@ class Call:
             ok = await self._send({"event": "dtmf", "dtmf": {"digit": d}}) and ok
         return ok
 
-    async def transfer(self, *numbers: Any, on_fail: str = "hangup") -> bool:
+    async def transfer(
+        self, *numbers: Any, on_fail: str = "hangup", warm: bool = False, bridge_timeout: Optional[int] = None
+    ) -> bool:
         """Hand the call to a person (inbound calls only).
 
         ``numbers`` are phone numbers or ``{"number": ..., "timeoutSec": ...}``;
         they are tried in order. ``on_fail="resume"`` returns to this stream when
         nobody answers. Progress arrives as ``transfer.*`` events.
+
+        ``warm=True``: a warm transfer. When the staff member answers, a
+        ``transfer.answered`` event arrives (``mode: "warm"``) and the caller
+        hears hold music; from then on the audio you send reaches only the staff
+        member, and theirs arrives as ``media`` with ``track == "agent"``. Brief
+        them, then call :meth:`bridge_transfer` to connect the caller, or
+        :meth:`cancel_transfer` to hang up on the staff member and carry on
+        with the caller. ``bridge_timeout`` (1-120 s, 30 when left out): KAT
+        connects them by itself when you have not bridged by then. Once they
+        are connected a ``transfer.bridged`` event arrives (``reason``:
+        ``"request"`` or ``"timeout"``), then ``stop``. :attr:`transfer_result`
+        follows the outcome.
         """
         targets = [n if isinstance(n, dict) else {"number": str(n)} for n in numbers]
-        return await self._send({"event": "transfer", "transfer": {"targets": targets, "onFail": on_fail}})
+        self.transfer_result = None
+        body: Dict[str, Any] = {"targets": targets, "onFail": on_fail}
+        if warm:
+            body["mode"] = "warm"
+            if bridge_timeout is not None:
+                body["bridgeTimeoutSec"] = check_bridge_timeout(bridge_timeout)
+        return await self._send({"event": "transfer", "transfer": body})
+
+    async def bridge_transfer(self) -> bool:
+        """Warm transfer: connect the caller to the staff member you have briefed.
+
+        Send it after ``transfer.answered``; earlier it is ignored. KAT answers
+        with ``transfer.bridged`` and the stream then ends (``stop``), as with
+        a direct transfer.
+        """
+        return await self._send({"event": "transfer.bridge"})
+
+    async def cancel_transfer(self) -> bool:
+        """Warm transfer: hang up on the staff member; the caller comes back to this stream.
+
+        A ``transfer.failed`` event follows (``reason: "CANCELLED"``, ``resumed: true``).
+        """
+        return await self._send({"event": "transfer.cancel"})
 
     async def hangup(self) -> None:
         """End the call (closes the stream)."""
         self.ended = True
         await self._ws.close(1000)
+
+
+def check_bridge_timeout(seconds: Any) -> int:
+    """A warm transfer's bridge timeout: a whole number of seconds from 1 to 120. Raises ValueError otherwise."""
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds != int(seconds) or not 1 <= seconds <= 120:
+        raise ValueError("bridge_timeout must be a whole number of seconds from 1 to 120, not %r" % (seconds,))
+    return int(seconds)
 
 
 Handler = Callable[[Call], Awaitable[Any]]

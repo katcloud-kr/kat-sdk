@@ -18,7 +18,7 @@ import urllib.parse
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from . import _ws
-from ._voice_tools import TRANSFER_FAILED, Toolbox, key_pressed, last_words
+from ._voice_tools import Toolbox, key_pressed, last_words, transfer_failed_note
 
 OPENAI_API_URL = "https://api.openai.com/v1"
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime"
@@ -666,6 +666,8 @@ def pipeline(
     on_event: Optional[Callable[[Any, Dict[str, Any]], Any]] = None,
     max_tool_rounds: int = 5,
     dtmf: bool = False,
+    warm_transfer: bool = False,
+    bridge_timeout: Optional[int] = None,
 ) -> Callable[[Any], Awaitable[None]]:
     """A call handler assembled from speech-to-text, a text model and text-to-speech.
 
@@ -675,12 +677,24 @@ def pipeline(
     ``dtmf=True`` adds a ``send_dtmf`` tool that presses keypad keys. Keys the
     caller presses stop the current answer and reach the model as a user
     message (``(The caller pressed 1 on the keypad.)``).
+    ``warm_transfer=True`` makes ``transfer_call`` a warm transfer: the model
+    also writes a short ``summary`` for the staff member; when they answer,
+    the summary is spoken to them alone (the caller hears hold music) and the
+    caller is connected once it has played. If the staff member hangs up
+    first, the caller comes back to the model. ``bridge_timeout`` (1-120 s,
+    KAT's default 30) connects them anyway when the briefing takes longer.
+    Once connected, ``on_event`` gets ``{"type": "transfer.bridged", "reason":
+    "request" | "timeout"}`` and ``call.transfer_result`` says the same.
     ``on_event(call, event)`` receives ``{"type": "transcript" | "dtmf" |
-    "speech" | "tool_call" | "error", ...}``.
+    "speech" | "briefing" | "transfer.bridged" | "tool_call" | "error", ...}``.
     """
+    if warm_transfer and bridge_timeout is not None:
+        from .voice import check_bridge_timeout
+
+        check_bridge_timeout(bridge_timeout)
 
     async def handler(call: Any) -> None:
-        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf)
+        toolbox = Toolbox(call, tools, hangup, transfer_to, dtmf=dtmf, warm=warm_transfer, bridge_timeout=bridge_timeout)
         specs = toolbox.spoken_specs
         history: List[Dict[str, Any]] = [{"role": "system", "content": instructions}]
         session = await stt.connect(call)
@@ -695,10 +709,10 @@ def pipeline(
         trace = toolbox.trace
         timing: Dict[str, Any] = {"since": None, "span": None}
 
-        async def speak(text: str) -> None:
+        async def speak(text: str, kind: str = "speech") -> None:
             if not text.strip():
                 return
-            await notify({"type": "speech", "text": text})
+            await notify({"type": kind, "text": text})
             trace.debug("saying %r", text)
             async for audio in tts.stream(text, call):
                 if timing["since"] is not None:
@@ -789,6 +803,16 @@ def pipeline(
             except Exception as error:
                 await notify({"type": "error", "error": error})
 
+        async def brief() -> None:
+            # Warm transfer answered: only the staff member hears this. Bridge once it has played.
+            try:
+                await speak(toolbox.summary, "briefing")
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                await notify({"type": "error", "error": error})
+            await toolbox.briefed()
+
         async def interrupt() -> None:
             task = current["task"]
             if task is not None and not task.done():
@@ -802,17 +826,22 @@ def pipeline(
         async def phone_to_stt() -> None:
             async for event in call:
                 if event.type == "media":
-                    if event.payload:
+                    if event.payload and event.track != "agent":  # the staff member's words are not for the model
                         await session.send(event.audio)
                     continue
+                if event.type == "transfer.bridged":
+                    await notify({"type": "transfer.bridged", "reason": (event.data.get("transfer") or {}).get("reason")})
                 result = await toolbox.phone_event(event)
                 if result == "end":
                     return
-                if result == "transfer_failed":
+                if result == "briefing":
                     await interrupt()
-                    history.append({"role": "user", "content": TRANSFER_FAILED})
+                    start(brief())
+                elif result == "transfer_failed":
+                    await interrupt()
+                    history.append({"role": "user", "content": transfer_failed_note(event)})
                     start(respond())
-                elif result == "dtmf" and toolbox.pending is None:
+                elif result == "dtmf" and toolbox.pending is None and not call.briefing:
                     trace.debug("key pressed")
                     await notify({"type": "dtmf", "digit": event.digit})
                     if current["task"] is not None and not current["task"].done():
@@ -823,6 +852,8 @@ def pipeline(
 
         async def stt_to_model() -> None:
             async for kind, value in session:
+                if call.briefing:
+                    continue  # the caller is on hold
                 if kind == "speech_started":
                     if toolbox.pending is None:  # the caller talks over us: stop speaking
                         await interrupt()
