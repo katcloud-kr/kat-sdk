@@ -22,6 +22,9 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - [ ] katcloud.kr 개발자 메뉴(`src/data/nav.ts`)에 GitHub · npm · PyPI 링크 추가, `/docs/quickstart` 에 설치 한 줄(`npm i @katcloud/sdk`, `pip install katcloud`) 추가.
 - [ ] CLI 의 SDK 가져오기를 상대 경로에서 `@katcloud/sdk` 로 바꾸기(`cli/bin/kat.js` TODO).
 
+## 5. 새 버전을 낼 때마다
+- [ ] `publish` 워크플로가 npm 에 `@katcloud/cli` 새 버전을 올린 뒤 Homebrew 탭(`katcloud-kr/homebrew-tap`)의 `Formula/kat.rb` 를 고친다: `url` 을 `https://registry.npmjs.org/@katcloud/cli/-/cli-<버전>.tgz` 로, `sha256` 을 그 파일의 값으로(`curl -sL <url> | sha256sum`, `npm view @katcloud/cli@<버전> dist.integrity` 의 sha512 와도 맞는지 확인). 탭 커밋도 회사 이름(KAT Cloud, official@katel.kr)으로.
+
 ## 0.1.1 (2026-12-04) 메모
 
 - 기본 주소를 `https://api.katcloud.kr` 로 바꿨다. 환경 변수는 `KATCLOUD_API_KEY` 가 먼저이고 `KAT_API_KEY` 도 읽는다.
@@ -86,6 +89,12 @@ Python SDK 는 PyPI(`katcloud`)에 Release 로 게시한다. npm(`@katcloud/sdk`
 - OpenTelemetry: 선택 의존성(Python extra `katcloud[otel]`, Node 선택 peer `@opentelemetry/api`). 깔려 있으면 `katcloud.call` > `katcloud.turn` > `katcloud.tool` span. 전화번호·도구 인자·대화 내용은 span 에 넣지 않는다. 처리기는 통화 span 을 현재 span 으로 두고 돈다.
 - 코드: `katcloud/_voice_trace.py`, `node/voice-trace.js`. 도구 기록은 Toolbox 에 있어서 네 음성 모델 연결과 pipeline 모두에 적용된다. 차례 span·첫 응답 시간은 pipeline 만.
 - 시험: 가짜 부품으로 로그·span 구조 확인(Python 은 OpenTelemetry 있을 때와 없을 때, Node 는 임시 폴더에 OpenTelemetry 를 깔아 확인). CI 는 Python 만 opentelemetry-sdk 를 깔아 span 까지 본다.
+
+## 0.14.0 (2026-12-05) 메모
+
+- `typecast_tts` / `typecastTts`: Typecast 공개 API 문서(typecast.ai/docs, 2026-12 기준)대로 `POST https://api.typecast.ai/v1/text-to-speech/stream`, 머리글 `X-API-KEY`, 본문 `voice_id`·`text`·`model`(ssfm-v30 기본, v31·v21)·`language`(ISO 639-3)·`prompt`·`output`. 스트리밍 WAV 는 16비트 모노 32 kHz 이고 첫 조각의 WAV 머리글 길이가 0xFFFFFFFF 라서, 머리글의 fmt 에서 주파수를 읽고 data 크기는 무시한다. 8 kHz 로 나누어떨어지는 묶음(32 kHz 는 4샘플, 44.1 kHz 는 441샘플)씩 바꿔 바로 보낸다. MP3 는 의존성 없이 풀 수 없어 `audio_format` 은 늘 wav 로 덮어쓴다. 실제 Typecast 키가 없어 가짜 서버 시험만 했다(실서버 미시험).
+- LiveKit 예제(`examples/python/livekit_sip.py`, `examples/node/livekit-sip.mjs`): KAT 쪽 값은 공개 문서(SIP 트렁크 API·콘솔 사용법·방화벽 안내)에서, LiveKit 쪽 API 이름은 LiveKit 문서와 공개 SDK 소스(livekit-api 2.x 의 `create_inbound_trunk`·`create_outbound_trunk`·`create_dispatch_rule`·`create_sip_participant`, livekit-server-sdk 의 `SipClient`·`AgentDispatchClient`, `SIPTransport` 는 `@livekit/protocol`)에서 확인했다. Python 예제의 LiveKit 객체 이름은 livekit-api 를 깔아 만들어 보는 데까지 확인했고, 실제 LiveKit 프로젝트·KAT 번호로 건 시험은 하지 않았다. 가정: LiveKit 수신 쪽 전송·포트(기본 TCP 5060, 환경 변수로 바꿈)와 SRTP 필요 여부는 양쪽 문서에 없다. 번호별 받는 곳(`mode: SIP`) 저장이 아직 열리지 않았으면 예제는 콘솔·`inboundEnabled` 안내를 찍는다.
+- Homebrew 탭 `katcloud-kr/homebrew-tap` 을 만들었다(`brew install katcloud-kr/tap/kat`). Homebrew 의 Node 공식(`depends_on "node"`, `std_npm_args`, `libexec.glob("bin/*")`)대로 npm tarball 을 설치한다. Windows 라 brew 로 설치해 보지 못했고 정적 확인만 했다. 위 "5. 새 버전을 낼 때마다" 에 따라 0.14.0 tarball 로 고쳤다.
 
 ## 0.13.0 (2026-12-05) 메모
 

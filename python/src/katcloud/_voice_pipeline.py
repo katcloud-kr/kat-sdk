@@ -10,6 +10,7 @@ any text model with an OpenAI-compatible chat endpoint can be used.
 import asyncio
 import base64
 import json
+import math
 import re
 import ssl as _ssl
 import time
@@ -523,6 +524,96 @@ def google_tts(
         audio = _strip_wav(base64.b64decode(content))
         if audio:
             yield audio
+
+    return _Tts(stream)
+
+
+TYPECAST_TTS_URL = "https://api.typecast.ai/v1/text-to-speech/stream"
+TYPECAST_STREAM_RATE = 32000  # the streaming endpoint's WAV is 16-bit mono at 32 kHz
+
+
+def _wav_head(data: bytes, default_rate: int) -> Optional[Tuple[int, int]]:
+    """``(sample_rate, offset of the samples)`` of a WAV stream's start, or None while more bytes are needed.
+
+    Bytes without a WAV header are taken as 16-bit mono PCM at ``default_rate``.
+    The data chunk's size is ignored: a stream announces an unknown length.
+    """
+    if len(data) < 12:
+        return None if b"RIFF".startswith(data[:4]) else (default_rate, 0)
+    if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return default_rate, 0
+    rate, at = default_rate, 12
+    while at + 8 <= len(data):
+        kind, size = data[at : at + 4], int.from_bytes(data[at + 4 : at + 8], "little")
+        if kind == b"data":
+            return rate, at + 8
+        if at + 8 + size > len(data):
+            return None
+        if kind == b"fmt " and size >= 16:
+            tag, channels = int.from_bytes(data[at + 8 : at + 10], "little"), int.from_bytes(data[at + 10 : at + 12], "little")
+            bits = int.from_bytes(data[at + 22 : at + 24], "little")
+            if tag not in (1, 0xFFFE) or channels != 1 or bits != 16:
+                raise VoiceServiceError(200, "unsupported WAV: format %d, %d channels, %d bits" % (tag, channels, bits))
+            rate = int.from_bytes(data[at + 12 : at + 16], "little")
+        at += 8 + size + (size & 1)
+    return None
+
+
+def typecast_tts(
+    *,
+    api_key: str,
+    voice_id: str,
+    model: str = "ssfm-v30",
+    language: Optional[str] = None,
+    prompt: Optional[Dict[str, Any]] = None,
+    output: Optional[Dict[str, Any]] = None,
+    options: Optional[Dict[str, Any]] = None,
+    url: str = TYPECAST_TTS_URL,
+    ssl: Any = None,
+) -> _Tts:
+    """Text-to-speech with Typecast, streamed and converted to the call's codec.
+
+    ``voice_id`` is a Typecast voice (``tc_...``, or ``uc_...`` for a custom
+    voice; list them with Typecast's ``GET /v3/voices``). ``language`` is an ISO 639-3
+    code such as ``"kor"`` (detected when left out). ``prompt`` sets the
+    emotion (``{"emotion_type": "preset", "emotion_preset": "happy"}`` or
+    ``{"emotion_type": "smart"}``); ``output`` sets ``audio_pitch``,
+    ``audio_tempo`` or ``target_lufs``. ``options`` is merged into the request.
+    The 32 kHz WAV stream is resampled to 8 kHz G.711 as it arrives.
+    """
+
+    async def stream(text: str, call: Any) -> AsyncIterator[bytes]:
+        from .voice import pcm16_to_alaw, pcm16_to_ulaw, resample_pcm16
+
+        body: Dict[str, Any] = {"voice_id": voice_id, "text": text, "model": model}
+        if language:
+            body["language"] = language
+        if prompt:
+            body["prompt"] = dict(prompt)
+        body["output"] = dict(output or {})
+        _merge(body, options or {})
+        body["output"]["audio_format"] = "wav"  # MP3 cannot be decoded without a dependency
+        headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
+        encode = pcm16_to_alaw if call.codec == "PCMA" else pcm16_to_ulaw
+        rest, rate, group = b"", 0, 2
+        async for data in http_stream("POST", url, headers, json.dumps(body).encode("utf-8"), ssl=ssl):
+            rest += data
+            if not rate:
+                head = _wav_head(rest, TYPECAST_STREAM_RATE)
+                if head is None:
+                    continue
+                rate, rest = head[0], rest[head[1] :]
+                group = 2 * (rate // math.gcd(rate, 8000))  # whole groups of samples that make whole 8 kHz samples
+            usable = len(rest) - len(rest) % group
+            if usable:
+                yield encode(resample_pcm16(rest[:usable], rate, 8000))
+                rest = rest[usable:]
+        if not rate and rest:  # a reply shorter than a WAV header
+            head = _wav_head(rest, TYPECAST_STREAM_RATE)
+            if head is not None:
+                rate, rest = head[0], rest[head[1] :]
+        if rate and len(rest) >= 2:
+            yield encode(resample_pcm16(rest[: len(rest) & ~1], rate, 8000))
 
     return _Tts(stream)
 

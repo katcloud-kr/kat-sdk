@@ -366,6 +366,93 @@ export function googleTts(opts) {
   };
 }
 
+const TYPECAST_STREAM_RATE = 32000; // the streaming endpoint's WAV is 16-bit mono at 32 kHz
+const RIFF = Buffer.from('RIFF', 'latin1');
+
+/**
+ * [sampleRate, offset of the samples] of a WAV stream's start, or null while more bytes are needed.
+ * Bytes without a WAV header are taken as 16-bit mono PCM at `defaultRate`. The data chunk's size is
+ * ignored: a stream announces an unknown length.
+ */
+export function _wavHead(data, defaultRate) {
+  if (data.length < 12) return RIFF.subarray(0, Math.min(4, data.length)).equals(data.subarray(0, 4)) ? null : [defaultRate, 0];
+  if (data.toString('latin1', 0, 4) !== 'RIFF' || data.toString('latin1', 8, 12) !== 'WAVE') return [defaultRate, 0];
+  let rate = defaultRate;
+  let at = 12;
+  while (at + 8 <= data.length) {
+    const kind = data.toString('latin1', at, at + 4);
+    const size = data.readUInt32LE(at + 4);
+    if (kind === 'data') return [rate, at + 8];
+    if (at + 8 + size > data.length) return null;
+    if (kind === 'fmt ' && size >= 16) {
+      const tag = data.readUInt16LE(at + 8);
+      const channels = data.readUInt16LE(at + 10);
+      const bits = data.readUInt16LE(at + 22);
+      if ((tag !== 1 && tag !== 0xfffe) || channels !== 1 || bits !== 16) {
+        throw new VoiceServiceError(200, `unsupported WAV: format ${tag}, ${channels} channels, ${bits} bits`);
+      }
+      rate = data.readUInt32LE(at + 12);
+    }
+    at += 8 + size + (size & 1);
+  }
+  return null;
+}
+
+const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+
+/**
+ * Text-to-speech with Typecast, streamed and converted to the call's codec.
+ * `voiceId` is a Typecast voice ('tc_...', or 'uc_...' for a custom voice; list them with Typecast's
+ * GET /v3/voices). `language` is an ISO 639-3 code such as 'kor' (detected when left out). `prompt` sets the
+ * emotion ({ emotion_type: 'preset', emotion_preset: 'happy' } or { emotion_type: 'smart' }); `output` sets
+ * audio_pitch, audio_tempo or target_lufs. `options` is merged into the request. The 32 kHz WAV stream is
+ * resampled to 8 kHz G.711 as it arrives.
+ * @param {{ apiKey: string, voiceId: string, model?: string, language?: string, prompt?: object,
+ *   output?: object, options?: object, url?: string }} opts
+ */
+export function typecastTts(opts) {
+  const { apiKey, voiceId, model = 'ssfm-v30', language, prompt, output, options } = opts;
+  const url = opts.url ?? 'https://api.typecast.ai/v1/text-to-speech/stream';
+  return {
+    async *stream(text, call, signal) {
+      const body = { voice_id: voiceId, text, model };
+      if (language) body.language = language;
+      if (prompt) body.prompt = { ...prompt };
+      body.output = { ...output };
+      merge(body, options ?? {});
+      body.output.audio_format = 'wav'; // MP3 cannot be decoded without a dependency
+      const encode = call.codec === 'PCMA' ? pcm16ToAlaw : pcm16ToUlaw;
+      let rest = Buffer.alloc(0);
+      let rate = 0;
+      let group = 2;
+      for await (const chunk of postStream(url, { 'X-API-KEY': apiKey }, body, signal)) {
+        rest = Buffer.concat([rest, chunk]);
+        if (!rate) {
+          const head = _wavHead(rest, TYPECAST_STREAM_RATE);
+          if (!head) continue;
+          [rate] = head;
+          rest = rest.subarray(head[1]);
+          group = 2 * (rate / gcd(rate, 8000)); // whole groups of samples that make whole 8 kHz samples
+        }
+        const usable = rest.length - (rest.length % group);
+        if (usable) {
+          yield encode(resamplePcm16(rest.subarray(0, usable), rate, 8000));
+          rest = rest.subarray(usable);
+        }
+      }
+      if (!rate && rest.length) {
+        // a reply shorter than a WAV header
+        const head = _wavHead(rest, TYPECAST_STREAM_RATE);
+        if (head) {
+          [rate] = head;
+          rest = rest.subarray(head[1]);
+        }
+      }
+      if (rate && rest.length >= 2) yield encode(resamplePcm16(rest.subarray(0, rest.length & ~1), rate, 8000));
+    },
+  };
+}
+
 // ---------------------------------------------------------------- the pipeline
 
 const SENTENCE_END = /[.!?]+["')\]]*\s+|[。！？]+|\n+/g;
