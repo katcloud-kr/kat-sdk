@@ -43,7 +43,8 @@ export interface Group {
 }
 
 export interface AvailableNumber { isAvailable?: boolean; phoneNumber?: string }
-export interface Channel { id?: number; phoneNumber?: string; displayName?: string; isPrimary?: boolean }
+/** `displayName` is the number alias set in the console number table (null if none). */
+export interface Channel { id?: number; phoneNumber?: string; displayName?: string | null; isPrimary?: boolean }
 
 export interface MessageSendResult {
   id?: string;
@@ -98,6 +99,8 @@ export interface CallHistory {
   /** 'STREAM' for media stream calls. */
   connection?: 'STREAM' | string;
   channelId?: number;
+  /** Alias of your number on this call (set in the console number table; same as `Channel.displayName`). null if none. */
+  channelDisplayName?: string | null;
   groupId?: number;
   createdAt?: string;
   updatedAt?: string;
