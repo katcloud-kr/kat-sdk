@@ -4,6 +4,8 @@ Python `katcloud`, Node `@katcloud/sdk`, CLI `@katcloud/cli` 는 같은 버전 �
 
 ## 다음 버전
 
+- 타입: 통화 기록 `CallHistory` 에 `channelDisplayName`(번호 별칭, 없으면 null) 을 더했습니다. `CALL_RECEIVED` · `CALL_COMPLETED` 웹훅 data 에도 같은 칸이 옵니다. `Channel.displayName` 은 콘솔 전화번호 표에서 붙인 별칭입니다.
+
 ## 0.16.0 (2026-12-06)
 
 - 음성 모델 처리기도 안내 후 넘기기를 합니다: `openai_realtime`·`gemini_live`·`elevenlabs_agent`·`deepgram_agent(warm_transfer=True, bridge_timeout=30)` / `openaiRealtime`·`geminiLive`·`elevenlabsAgent`·`deepgramAgent({ warmTransfer: true, bridgeTimeoutSec: 30 })`. 직원이 받으면 모델이 요약을 직원에게만 말하고, 다 재생되면 손님과 연결합니다. 직원이 먼저 끊으면 모델에게 돌아옵니다. Deepgram 은 요약을 그대로 말하고, 나머지는 지시로 말하게 합니다. ElevenLabs 는 에이전트의 `transfer_call` 클라이언트 도구에 `summary` 인자를 추가해야 합니다.

@@ -101,6 +101,7 @@ class CallHistory(TypedDict, total=False):
     callPhase: str
     connection: str  # STREAM for media stream calls
     channelId: int
+    channelDisplayName: Optional[str]  # 번호 별칭 (콘솔 전화번호 표). 없으면 None
     groupId: int
     createdAt: str
     updatedAt: str
